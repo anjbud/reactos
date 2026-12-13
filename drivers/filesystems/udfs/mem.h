@@ -16,7 +16,23 @@
     }
 
 #define MY_HEAP_ALIGN 63
-#define MyAlignSize__(size) (((size) + MY_HEAP_ALIGN) & (~MY_HEAP_ALIGN))
+
+/* Blocks larger than a page, up to 8 MB, are rounded up in steps of an eighth
+ * of their power of two (adding less than an eighth), so a buffer that keeps
+ * growing (a file's extent map) has room in proportion to its size. Every
+ * block is sized here, so a buffer has at least the room that follows from
+ * what it holds (cow.c relies on this). */
+static __inline ULONG
+MyAlignSize__(ULONG size)
+{
+    ULONG step = PAGE_SIZE / 8;
+
+    if (size <= PAGE_SIZE || size > 8 * 1024 * 1024)
+        return (size + MY_HEAP_ALIGN) & ~MY_HEAP_ALIGN;
+    while ((step << 4) <= size)
+        step <<= 1;
+    return (size + step - 1) & ~(step - 1);
+}
 
 #define PAGE_SIZE_ALIGN (PAGE_SIZE - 1)
 #define AlignToPageSize(size) (((size) + PAGE_SIZE_ALIGN) & (~PAGE_SIZE_ALIGN))
