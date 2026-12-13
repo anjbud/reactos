@@ -1758,6 +1758,7 @@ UDFGetRetrievalPointers(IN PIRP_CONTEXT IrpContext, IN PIRP Irp)
     ULONG i;
     ULONG LBS;
     ULONG LBSh;
+    BOOLEAN PagingIoResourceAcquired = FALSE;
 
     UDFPrint(("UDFGetRetrievalPointers\n"));
 
@@ -1843,6 +1844,10 @@ UDFGetRetrievalPointers(IN PIRP_CONTEXT IrpContext, IN PIRP Irp)
             try_return(RC = STATUS_OBJECT_NAME_NOT_FOUND);
         }
 
+        // Writes change the mapping under the paging resource (cow.c).
+        UDFAcquireResourceShared(&Fcb->FcbNonpaged->FcbPagingIoResource, TRUE);
+        PagingIoResourceAcquired = TRUE;
+
         AllocationSize = UDFGetFileAllocationSize(Vcb, FileInfo);
 
         LBS = Vcb->SectorSize;
@@ -1863,6 +1868,8 @@ UDFGetRetrievalPointers(IN PIRP_CONTEXT IrpContext, IN PIRP Irp)
                                    &SubMapping,
                                    &SubExtInfoSz,
                                    &AllocationSize);
+        UDFReleaseResource(&Fcb->FcbNonpaged->FcbPagingIoResource);
+        PagingIoResourceAcquired = FALSE;
         if (!NT_SUCCESS(RC))
             try_return(RC);
 
@@ -1905,6 +1912,8 @@ UDFGetRetrievalPointers(IN PIRP_CONTEXT IrpContext, IN PIRP Irp)
     _SEH2_FINALLY
     {
 
+        if (PagingIoResourceAcquired)
+            UDFReleaseResource(&Fcb->FcbNonpaged->FcbPagingIoResource);
         if (SubMapping)
             MyFreePool__(SubMapping);
     }

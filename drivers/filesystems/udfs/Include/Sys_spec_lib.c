@@ -330,8 +330,19 @@ UDFFileDirInfoToNT(IN PIRP_CONTEXT IrpContext,
             NTFileInfo->LastAccessTime.QuadPart = Fcb->LastAccessTime.QuadPart;
             NTFileInfo->ChangeTime.QuadPart = Fcb->ChangeTime.QuadPart;
 
-            NTFileInfo->AllocationSize.QuadPart =
-                UDFGetFileAllocationSize(Vcb, FileDirNdx->FileInfo);
+            // Writes edit an open file's mapping under its paging resource
+            // (cow.c). Read the mapping only if that resource is free now,
+            // without waiting for it under the directory lock; otherwise
+            // report the allocation size the Fcb keeps.
+            if (UDFAcquireResourceShared(&Fcb->FcbNonpaged->FcbPagingIoResource, FALSE))
+            {
+                NTFileInfo->AllocationSize.QuadPart = UDFGetFileAllocationSize(Vcb, FileDirNdx->FileInfo);
+                UDFReleaseResource(&Fcb->FcbNonpaged->FcbPagingIoResource);
+            }
+            else
+            {
+                NTFileInfo->AllocationSize.QuadPart = Fcb->Header.AllocationSize.QuadPart;
+            }
             NTFileInfo->EndOfFile.QuadPart = UDFGetFileSize(FileDirNdx->FileInfo);
 
             if (FileDirNdx->FI_Flags & UDF_FI_FLAG_SYS_ATTR)
