@@ -601,12 +601,11 @@ UDFLongAllocDescToMapping(IN PIRP_CONTEXT IrpContext,
     EXTENT_INFO NextAllocLoc;
     BOOLEAN ContinueChain;
 
-    /* AED chains may be much longer than a kernel stack permits recursion. */
+    /* AED chains may be much longer than a kernel stack permits recursion.
+     * The chain is followed in this loop, so its length isn't limited; a
+     * repeated AED sector (checked below) ends it as a cycle. */
     for (;;)
     {
-        if (Depth > ALLOC_DESC_MAX_RECURSE)
-            goto fail;
-
         ExtPrint(("UDFLongAllocDescToMapping: len=%x, depth=%x\n", AllocDescLength, Depth));
         lim = AllocDescLength / sizeof(LONG_AD);
         if (lim >= (0xffffffffU / sizeof(EXTENT_AD)))
