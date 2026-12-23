@@ -20,6 +20,101 @@
 // define the file specific bug-check id
 #define UDF_BUG_CHECK_ID UDF_FILE_WRITE
 
+/*
+ * Write the data of a non-cached write, with the main resource held and the
+ * buffer locked. The paging resource is held exclusive throughout:
+ * UDFMarkAllocatedAsRecorded may free and replace the mapping others would be
+ * reading, and copy-on-write edits it.
+ */
+static NTSTATUS
+UDFWriteNonCachedData(
+    PIRP_CONTEXT IrpContext,
+    PFCB Fcb,
+    LONGLONG StartingOffset,
+    ULONG ByteCount,
+    PVOID SystemBuffer,
+    PSIZE_T NumberBytesWritten)
+{
+    PVCB Vcb = Fcb->Vcb;
+    PIRP Irp = IrpContext->Irp;
+    PUDF_DATALOC_INFO Dloc;
+    struct UDF_IO_CONTEXT LocalIoContext;
+    PUDF_COW_FREE Replaced = NULL;
+    BOOLEAN PagingIoResourceAcquired = FALSE;
+    LONGLONG ASize;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    _SEH2_TRY
+    {
+        // Initialize the IoContext for the write (always synchronous).
+
+        RtlZeroMemory(&LocalIoContext, sizeof(struct UDF_IO_CONTEXT));
+        KeInitializeEvent(&LocalIoContext.SyncEvent, NotificationEvent, FALSE);
+        IrpContext->IoContext = &LocalIoContext;
+        ClearFlag(IrpContext->Flags, IRP_CONTEXT_FLAG_ALLOC_IO);
+
+        UDFAcquirePagingIoExclusive(IrpContext, Fcb);
+        PagingIoResourceAcquired = TRUE;
+
+        if (Fcb->FcbState & UDF_FCB_EMBEDDED_DATA)
+        {
+            //  In-ICB (embedded) data: write via extent walker
+            //  (data lives inside the ICB sector, no disk extent to dispatch).
+
+            Status = UDFWriteFile__(
+                IrpContext, Vcb, Fcb->FileInfo, StartingOffset, ByteCount, FALSE, (PCHAR)SystemBuffer,
+                NumberBytesWritten);
+        }
+        else
+        {
+            /* File data copy-on-write: put recorded data being
+             * overwritten in new blocks (cow.c). */
+            if (Vcb->Cow)
+                Replaced = UDFCowRelocateData(IrpContext, Vcb, Fcb, StartingOffset, ByteCount);
+            Status = UDFNonCachedIo(IrpContext, Fcb, StartingOffset, ByteCount);
+            *NumberBytesWritten = (ULONG)Irp->IoStatus.Information;
+        }
+
+        Dloc = Fcb->FileInfo->Dloc;
+        UDFCowRelocateDone(Vcb, Dloc, Replaced);
+
+        /* Rebuild at most once per checkpoint unless this is a
+         * write-through request. Taking Main after Paging must
+         * not block. Unflushed mappings remain dirty. */
+        if (Replaced && NT_SUCCESS(Status) &&
+            (FlagOn(IrpContext->Flags, IRP_CONTEXT_FLAG_WRITE_THROUGH) ||
+             InterlockedCompareExchange(&Dloc->CowDataFlushSerial, 0, 0) !=
+                 InterlockedCompareExchange(&Vcb->CowCheckpointSerial, 0, 0)))
+        {
+            PERESOURCE Main = &Fcb->FcbNonpaged->FcbResource;
+            BOOLEAN Owned, Taken;
+            KeEnterCriticalRegion();
+            Owned = ExIsResourceAcquiredSharedLite(Main);
+            Taken = !Owned && ExAcquireResourceExclusiveLite(Main, FALSE);
+            if (Owned || Taken)
+            {
+                (VOID) UDFFlushFE(
+                    IrpContext, Vcb, Fcb->FileInfo, UDFGetRefPartNumByPhysLba(Vcb, Dloc->FELoc.Mapping[0].extLocation));
+                if (Taken)
+                    ExReleaseResourceLite(Main);
+            }
+            KeLeaveCriticalRegion();
+        }
+
+        ASize = UDFGetFileAllocationSize(Vcb, Fcb->FileInfo);
+        UDFSetFileSizeInDirNdx(Vcb, Fcb->FileInfo, &ASize);
+    }
+    _SEH2_FINALLY
+    {
+        if (PagingIoResourceAcquired)
+            UDFReleasePagingIo(IrpContext, Fcb);
+        IrpContext->IoContext = NULL;
+    }
+    _SEH2_END;
+
+    return Status;
+} // end UDFWriteNonCachedData()
+
 /*************************************************************************
 *
 * Function: UDFCommonWrite()
@@ -54,7 +149,6 @@ UDFCommonWrite(PIRP_CONTEXT IrpContext, PIRP Irp)
     PVCB Vcb = NULL;
     PVOID SystemBuffer = NULL;
 
-    LONGLONG ASize;
     LONGLONG OldVDL;
 
     BOOLEAN PagingIoResourceAcquired = FALSE;
@@ -71,7 +165,6 @@ UDFCommonWrite(PIRP_CONTEXT IrpContext, PIRP Irp)
     BOOLEAN RecursiveWriteThrough = FALSE;
     BOOLEAN ZeroBlock = FALSE;
     BOOLEAN ZeroBlockDone = FALSE;
-    struct UDF_IO_CONTEXT LocalIoContext;
 
     // Examine our input parameters to determine if this is noncached and/or
     // a paging io operation.
@@ -775,94 +868,10 @@ UDFCommonWrite(PIRP_CONTEXT IrpContext, PIRP Irp)
             }
             Fcb->NtReqFCBFlags |= UDF_NTREQ_FCB_MODIFIED;
 
-            // Acquire PagingIoResource exclusive to serialize with
-            // UDFMarkAllocatedAsRecorded which may free and replace
-            // ExtInfo->Mapping during NOT_RECORDED -> RECORDED conversion.
-            // Without this, a concurrent UDFResizeExtent (holding PagingIoResource
-            // exclusive for file extension) can use a stale Mapping pointer
-            // that was freed by our UDFMarkAllocatedAsRecorded call.
-            if (!PagingIoResourceAcquired)
-            {
-                UDFAcquirePagingIoExclusive(IrpContext, Fcb);
-                PagingIoResourceAcquired = TRUE;
-            }
-
-            if (Fcb->FcbState & UDF_FCB_EMBEDDED_DATA)
-            {
-
-                //  In-ICB (embedded) data — write via extent walker
-                //  (data lives inside the ICB sector, no disk extent to dispatch).
-
-                Status = UDFWriteFile__(IrpContext,
-                                        Vcb,
-                                        Fcb->FileInfo,
-                                        StartingOffset,
-                                        TruncatedLength,
-                                        FALSE,
-                                        (PCHAR)SystemBuffer,
-                                        &NumberBytesWritten);
-            }
-            else
-            {
-
-                //
-                //  Initialize the IoContext for the write (always synchronous).
-                //
-
-                IrpContext->IoContext = &LocalIoContext;
-                ClearFlag(IrpContext->Flags, IRP_CONTEXT_FLAG_ALLOC_IO);
-
-                RtlZeroMemory(&LocalIoContext, sizeof(struct UDF_IO_CONTEXT));
-
-                KeInitializeEvent(&LocalIoContext.SyncEvent, NotificationEvent, FALSE);
-
-                /* File data copy-on-write: put recorded data being
-                 * overwritten in new blocks (cow.c). */
-                {
-                    PUDF_COW_FREE Replaced = Vcb->Cow ? UDFCowRelocateData(IrpContext,
-                                                                           Vcb,
-                                                                           Fcb,
-                                                                           StartingOffset,
-                                                                           TruncatedLength)
-                                                      : NULL;
-                    Status = UDFNonCachedIo(IrpContext, Fcb, StartingOffset, TruncatedLength);
-                    UDFCowRelocateDone(Vcb, Fcb->FileInfo->Dloc, Replaced);
-                    /* Rebuild at most once per checkpoint unless this is a
-                     * write-through request. Taking Main after Paging must
-                     * not block. Unflushed mappings remain dirty. */
-                    if (Replaced && NT_SUCCESS(Status) &&
-                        (FlagOn(IrpContext->Flags, IRP_CONTEXT_FLAG_WRITE_THROUGH) ||
-                         InterlockedCompareExchange(&Fcb->FileInfo->Dloc->CowDataFlushSerial, 0, 0) !=
-                             InterlockedCompareExchange(&Vcb->CowCheckpointSerial, 0, 0)))
-                    {
-                        PERESOURCE Main = &Fcb->FcbNonpaged->FcbResource;
-                        BOOLEAN Owned, Taken;
-                        KeEnterCriticalRegion();
-                        Owned = ExIsResourceAcquiredSharedLite(Main);
-                        Taken = !Owned && ExAcquireResourceExclusiveLite(Main, FALSE);
-                        if (Owned || Taken)
-                        {
-                            (VOID) UDFFlushFE(IrpContext,
-                                              Vcb,
-                                              Fcb->FileInfo,
-                                              UDFGetRefPartNumByPhysLba(Vcb,
-                                                                        Fcb->FileInfo->Dloc->FELoc
-                                                                            .Mapping[0]
-                                                                            .extLocation));
-                            if (Taken)
-                                ExReleaseResourceLite(Main);
-                        }
-                        KeLeaveCriticalRegion();
-                    }
-                }
-                IrpContext->IoContext = NULL;
-                NumberBytesWritten = (ULONG)Irp->IoStatus.Information;
-            }
+            Status = UDFWriteNonCachedData(
+                IrpContext, Fcb, StartingOffset, TruncatedLength, SystemBuffer, &NumberBytesWritten);
 
             UDFUnlockCallersBuffer(IrpContext, Irp, SystemBuffer);
-
-            ASize = UDFGetFileAllocationSize(Vcb, Fcb->FileInfo);
-            UDFSetFileSizeInDirNdx(Vcb, Fcb->FileInfo, &ASize);
 
             try_return(Status);
         }
