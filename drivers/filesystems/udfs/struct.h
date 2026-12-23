@@ -681,6 +681,7 @@ struct VCB
     ERESOURCE MetadataGrowResource;
     // copy-on-write of the metadata partition (cow.c)
     ERESOURCE CowResource;
+    ERESOURCE CowEntryResource;
     struct _UDF_COW *Cow;
     // Changes on COW start and each committed checkpoint, including across restarts.
     volatile LONG CowCheckpointSerial;

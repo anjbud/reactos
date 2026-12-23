@@ -1114,6 +1114,7 @@ UDFInitializeVCB(_In_ PIRP_CONTEXT IrpContext,
         ExInitializeResourceLite(&Vcb->BitMapResource1);
         ExInitializeResourceLite(&Vcb->MetadataGrowResource);
         ExInitializeResourceLite(&Vcb->CowResource);
+        ExInitializeResourceLite(&Vcb->CowEntryResource);
         KeInitializeSpinLock(&Vcb->CowDataLock);
 
         ExInitializeResourceLite(&Vcb->DlocResource);

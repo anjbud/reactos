@@ -13,7 +13,11 @@
  * exclusive for metadata writes, checkpoints and start/stop. It is always
  * the innermost lock: it is taken inside the sector I/O layer, so nothing
  * else may be acquired while it is held. BitMapResource1, when needed, is
- * taken before it or after it is released. */
+ * taken before it or after it is released.
+ *
+ * Vcb->CowEntryResource keeps a checkpoint out while a file entry is written
+ * in parts (UDFCowBeginEntry). A checkpoint takes it exclusive before
+ * CowResource and never waits for BitMapResource1 while it holds it. */
 
 static VOID
 CowLock(PVCB Vcb, BOOLEAN Exclusive)
@@ -608,9 +612,13 @@ UDFCowCheckpoint(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN BOOLEAN ApplyAllFre
     cow->Pending = NULL;
     UDFReleaseResource(&(Vcb->BitMapResource1));
 
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&Vcb->CowEntryResource, TRUE);
     CowLock(Vcb, TRUE);
     status = CowCheckpointLocked(IrpContext, Vcb, cow);
     CowUnlock(Vcb);
+    ExReleaseResourceLite(&Vcb->CowEntryResource);
+    KeLeaveCriticalRegion();
 
     if (NT_SUCCESS(status))
     {
@@ -623,6 +631,38 @@ UDFCowCheckpoint(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN BOOLEAN ApplyAllFre
         UDFReleaseResource(&(Vcb->BitMapResource1));
     }
     return status;
+}
+
+/*
+ * A file entry whose allocation descriptors don't all fit in its block takes
+ * several metadata writes. The background checkpoint can run between them,
+ * since it stops waiting for the volume resource after a while, and would
+ * then commit a list that is part old and part new. So checkpoints are kept
+ * out from the first of those writes to the last. No metadata blocks may be
+ * allocated in between: that can start a checkpoint. TRUE if UDFCowEndEntry
+ * has something to end.
+ */
+BOOLEAN
+UDFCowBeginEntry(IN PVCB Vcb)
+{
+    if (!Vcb->Cow)
+        return FALSE;
+    KeEnterCriticalRegion();
+    /* Doesn't queue behind a waiting checkpoint. A shrink writes the entry
+     * with BitMapResource1 held, which an entry write that the checkpoint
+     * is waiting for can need. */
+    ExAcquireSharedStarveExclusive(&Vcb->CowEntryResource, TRUE);
+    return TRUE;
+}
+
+VOID
+UDFCowEndEntry(IN PVCB Vcb, IN OUT PBOOLEAN Held)
+{
+    if (!*Held)
+        return;
+    *Held = FALSE;
+    ExReleaseResourceLite(&Vcb->CowEntryResource);
+    KeLeaveCriticalRegion();
 }
 
 /*

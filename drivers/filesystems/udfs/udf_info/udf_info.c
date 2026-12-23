@@ -6571,6 +6571,7 @@ UDFFlushFEInternal(IN PIRP_CONTEXT IrpContext,
     SIZE_T WrittenBytes = 0;
     uint16 AllocMode;
     uint32 lba;
+    BOOLEAN EntryHeld = FALSE;
 
     AllocMode = ((PFILE_ENTRY)(FileInfo->Dloc->FileEntry))->icbTag.flags & ICB_FLAG_ALLOC_MASK;
 #ifdef UDF_DBG
@@ -6645,9 +6646,12 @@ retry_flush_FE:
         else if (NewAllocDescs)
         {
             ASSERT(AllocMode != ICB_FLAG_AD_IN_ICB);
+            /* These blocks and the file entry are committed together. */
+            EntryHeld = UDFCowBeginEntry(Vcb);
             status = UDFPadLastSector(IrpContext, Vcb, &FileInfo->Dloc->AllocLoc);
             if (!NT_SUCCESS(status))
             {
+                UDFCowEndEntry(Vcb, &EntryHeld);
                 MyFreePool__(NewAllocDescs);
                 return status;
             }
@@ -6670,6 +6674,7 @@ retry_flush_FE:
             MyFreePool__(NewAllocDescs);
             if (!NT_SUCCESS(status))
             {
+                UDFCowEndEntry(Vcb, &EntryHeld);
                 UDFPrint(("  FlushFE: UDFWriteExtent() faliled (%x)\n", status));
                 return status;
             }
@@ -6768,17 +6773,20 @@ retry_flush_FE:
         if (StageBuffer && UDFCanStageFileEntry(Vcb, FileInfo) &&
             UDFSerializeFEBlock(Vcb, FileInfo, PartNum) == 512)
         {
+            UDFCowEndEntry(Vcb, &EntryHeld);
             RtlCopyMemory(StageBuffer, FileInfo->Dloc->FileEntry, 512);
             *Staged = TRUE;
             return STATUS_SUCCESS;
         }
         status = UDFWriteFEBlock(IrpContext, Vcb, FileInfo, PartNum);
+        UDFCowEndEntry(Vcb, &EntryHeld);
         if (!NT_SUCCESS(status))
         {
             UDFPrint(("  FlushFE: UDFWriteExtent(2) failed (%x)\n", status));
             if (status == STATUS_DEVICE_DATA_ERROR)
             {
             relocate_FE:
+                UDFCowEndEntry(Vcb, &EntryHeld);
                 UDFPrint(("  try to relocate\n"));
 
                 EXTENT_INFO _FEExtInfo = {0};

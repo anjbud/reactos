@@ -1398,6 +1398,7 @@ UDFDeleteVCB(PIRP_CONTEXT IrpContext, PVCB Vcb)
         UDFDeleteResource(&(Vcb->MetadataGrowResource));
         UDFCowTeardown(Vcb);
         UDFDeleteResource(&(Vcb->CowResource));
+        UDFDeleteResource(&(Vcb->CowEntryResource));
 
         UDFDeleteResource(&(Vcb->DlocResource));
         UDFDeleteResource(&(Vcb->DlocResource2));

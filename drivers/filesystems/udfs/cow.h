@@ -26,7 +26,9 @@
  * region is rebuilt larger (UDFCowWiden).
  *
  * The background checkpoint waits for the volume resource, so it never
- * records a create, delete or rename half done.
+ * records a create, delete or rename half done, unless the volume stays busy
+ * for longer than it waits. File entries that take several writes keep every
+ * checkpoint out by themselves (UDFCowBeginEntry).
  *
  * File data: an overwrite of recorded file data is written to newly
  * allocated blocks and the file's mapping is switched to them, so a crash
@@ -119,6 +121,12 @@ UDFCowTeardown(IN PVCB Vcb);
 
 NTSTATUS
 UDFCowCheckpoint(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN BOOLEAN ApplyAllFrees);
+
+BOOLEAN
+UDFCowBeginEntry(IN PVCB Vcb);
+
+VOID
+UDFCowEndEntry(IN PVCB Vcb, IN OUT PBOOLEAN Held);
 
 BOOLEAN
 UDFCowIo(IN PIRP_CONTEXT IrpContext,
