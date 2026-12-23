@@ -1412,9 +1412,18 @@ UDFFindMinSuitableExtent(IN PVCB Vcb,
 
                 ASSERT(i <= scanLim);
 
-                len = UDFGetBitmapLen((uint32 *)(Vcb->FSBM_Bitmap), i, scanLim);
+                BOOLEAN isFree = UDFGetFreeBit((uint32 *)(Vcb->FSBM_Bitmap), i);
+                SIZE_T countLim = scanLim;
 
-                if (UDFGetFreeBit((uint32 *)(Vcb->FSBM_Bitmap), i))
+                /* An allocation takes the first run that is long enough, so
+                 * don't count on to where that run ends: on an empty volume
+                 * that is the end of the bitmap. The metadata-growth caller
+                 * aligns inside the run and needs all of it. */
+                if (isFree && !(AllocFlags & EXTENT_FLAG_IGNORE_HINT) && scanLim - i > LengthInBlocks)
+                    countLim = i + LengthInBlocks;
+                len = UDFGetBitmapLen((uint32 *)(Vcb->FSBM_Bitmap), i, countLim);
+
+                if (isFree)
                 {
                     if (len >= LengthInBlocks)
                     {
