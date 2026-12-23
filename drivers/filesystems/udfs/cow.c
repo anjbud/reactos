@@ -592,18 +592,68 @@ CowCheckpointLocked(PIRP_CONTEXT IrpContext, PVCB Vcb, PUDF_COW Cow)
     return status;
 }
 
+/*
+ * A read or write that doesn't wait for the disk holds only the main resource
+ * once it is on its way. A write can replace the blocks it uses meanwhile, and
+ * they must not be used again until it is done. So this counts it, with the
+ * paging resource still held, until the completion routine takes it off the
+ * count returned. A checkpoint that frees replaced blocks has new ones counted
+ * apart (CowTurnReads) and waits until the ones before are done.
+ */
+volatile LONG *
+UDFCowCountRead(IN PVCB Vcb)
+{
+    volatile LONG *count;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&Vcb->CowReadsLock, &irql);
+    count = &Vcb->CowReads[Vcb->CowReadsTurn];
+    InterlockedIncrement(count);
+    KeReleaseSpinLock(&Vcb->CowReadsLock, irql);
+    return count;
+}
+
+/* One at a time, each followed by CowWaitForReads, so the count new ones go
+ * to is at 0 when they start. */
+static volatile LONG *
+CowTurnReads(PVCB Vcb)
+{
+    volatile LONG *before;
+    KIRQL irql;
+
+    KeAcquireSpinLock(&Vcb->CowReadsLock, &irql);
+    before = &Vcb->CowReads[Vcb->CowReadsTurn];
+    Vcb->CowReadsTurn ^= 1;
+    KeReleaseSpinLock(&Vcb->CowReadsLock, irql);
+    return before;
+}
+
+static VOID
+CowWaitForReads(volatile LONG *Before)
+{
+    LARGE_INTEGER delay;
+
+    delay.QuadPart = -10LL * 1000;
+    while (InterlockedCompareExchange(Before, 0, 0))
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+}
+
 static NTSTATUS
 CowCheckpoint(PIRP_CONTEXT IrpContext, PVCB Vcb)
 {
     PUDF_COW cow = Vcb->Cow;
-    PUDF_COW_FREE ready;
+    PUDF_COW_FREE ready, replaced;
+    volatile LONG *reads = NULL;
     NTSTATUS status;
 
     if (!cow)
         return STATUS_SUCCESS;
     /* A free waits until the checkpoint after the one that follows it, so
-     * the sector write that dropped the reference is committed first. */
+     * the sector write that dropped the reference is committed first. For
+     * replaced blocks that write came first: this checkpoint commits it. */
     UDFAcquireResourceExclusive(&(Vcb->BitMapResource1), TRUE);
+    replaced = cow->Replaced;
+    cow->Replaced = NULL;
     ready = cow->Waiting;
     cow->Waiting = cow->Pending;
     cow->Pending = NULL;
@@ -612,18 +662,24 @@ CowCheckpoint(PIRP_CONTEXT IrpContext, PVCB Vcb)
     KeEnterCriticalRegion();
     ExAcquireResourceExclusiveLite(&Vcb->CowEntryResource, TRUE);
     CowLock(Vcb, TRUE);
+    if (replaced)
+        reads = CowTurnReads(Vcb);
     status = CowCheckpointLocked(IrpContext, Vcb, cow);
     CowUnlock(Vcb);
+    if (reads)
+        CowWaitForReads(reads);
     ExReleaseResourceLite(&Vcb->CowEntryResource);
     KeLeaveCriticalRegion();
 
     if (NT_SUCCESS(status))
     {
+        CowApplyFrees(Vcb, cow, replaced);
         CowApplyFrees(Vcb, cow, ready);
     }
     else
     {
         UDFAcquireResourceExclusive(&(Vcb->BitMapResource1), TRUE);
+        cow->Replaced = CowJoin(replaced, cow->Replaced);
         cow->Waiting = CowJoin(ready, cow->Waiting);
         UDFReleaseResource(&(Vcb->BitMapResource1));
     }
@@ -703,9 +759,8 @@ CowThread(PVOID Context)
         KeWaitForSingleObject(&cow->Wake, Executive, KernelMode, FALSE, &timeout);
         if (cow->Stop)
             break;
-        if (Vcb->VcbCondition != VcbMounted ||
-            FlagOn(Vcb->VcbState, VCB_STATE_VOLUME_READ_ONLY | UDF_VCB_FLAGS_DEAD) ||
-            (!cow->DirtyUnits && !cow->Pending && !cow->Waiting))
+        if (Vcb->VcbCondition != VcbMounted || FlagOn(Vcb->VcbState, VCB_STATE_VOLUME_READ_ONLY | UDF_VCB_FLAGS_DEAD) ||
+            (!cow->DirtyUnits && !cow->Pending && !cow->Waiting && !cow->Replaced))
             continue;
         RtlZeroMemory(&irpContext, sizeof(irpContext));
         irpContext.NodeIdentifier.NodeTypeCode = UDF_NODE_TYPE_IRP_CONTEXT;
@@ -783,6 +838,7 @@ CowFree(PUDF_COW Cow)
         MyFreePool__(Cow->AltMaps[u]);
     CowFreeList(Cow->Pending);
     CowFreeList(Cow->Waiting);
+    CowFreeList(Cow->Replaced);
     MyFreePool__(Cow);
 }
 
@@ -1305,10 +1361,11 @@ CowStopHeld(PIRP_CONTEXT IrpContext, PVCB Vcb)
 
     /* Frees that found it on had this lock; they are all in the lists now. */
     UDFAcquireResourceExclusive(&(Vcb->BitMapResource1), TRUE);
-    all = CowJoin(cow->Waiting, cow->Pending);
-    cow->Waiting = cow->Pending = NULL;
+    all = CowJoin(cow->Replaced, CowJoin(cow->Waiting, cow->Pending));
+    cow->Replaced = cow->Waiting = cow->Pending = NULL;
     UDFReleaseResource(&(Vcb->BitMapResource1));
 
+    CowWaitForReads(CowTurnReads(Vcb));
     CowApplyFrees(Vcb, NULL, all);
     for (i = 0; i < cow->AltMapCount; i++)
         UDFMarkSpaceAsXXX(Vcb, 0, cow->AltMaps[i], AS_DISCARDED);
@@ -2047,10 +2104,13 @@ UDFCowRelocateDone(IN PVCB Vcb, IN PUDF_DATALOC_INFO Dloc, IN PUDF_COW_FREE Old)
     KeReleaseSpinLock(&Vcb->CowDataLock, irql);
 }
 
+/* Release the blocks the file entry just written no longer refers to, which
+ * the next checkpoint frees, or all. */
 static VOID
 CowReleaseDataFrees(PVCB Vcb, PUDF_DATALOC_INFO Dloc, BOOLEAN All)
 {
-    PUDF_COW_FREE ready = NULL, keep = NULL, node, next;
+    PUDF_COW_FREE ready = NULL, last = NULL, keep = NULL, node, next;
+    PUDF_COW cow;
     KIRQL irql;
 
     if (!Dloc->CowDataFrees)
@@ -2061,6 +2121,8 @@ CowReleaseDataFrees(PVCB Vcb, PUDF_DATALOC_INFO Dloc, BOOLEAN All)
         next = node->Next;
         if (All || node->Gen - Dloc->CowDataGenBuilt <= 0)
         {
+            if (!ready)
+                last = node;
             node->Next = ready;
             ready = node;
         }
@@ -2072,6 +2134,18 @@ CowReleaseDataFrees(PVCB Vcb, PUDF_DATALOC_INFO Dloc, BOOLEAN All)
     }
     Dloc->CowDataFrees = keep;
     KeReleaseSpinLock(&Vcb->CowDataLock, irql);
+    if (ready && !All)
+    {
+        UDFAcquireResourceExclusive(&(Vcb->BitMapResource1), TRUE);
+        cow = Vcb->Cow;
+        if (cow)
+        {
+            last->Next = cow->Replaced;
+            cow->Replaced = ready;
+            ready = NULL;
+        }
+        UDFReleaseResource(&(Vcb->BitMapResource1));
+    }
     /* With copy-on-write on these wait two checkpoints in cow.c. */
     for (node = ready; node; node = next)
     {

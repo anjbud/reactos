@@ -119,6 +119,7 @@ struct UDF_IO_CONTEXT
             PERESOURCE Resource;
             ERESOURCE_THREAD ResourceThreadId;
             ULONG RequestedByteCount;
+            volatile LONG *Counted; // where UDFCowCountRead counted it
         };
 
         //  Synchronous non-cached I/O.
@@ -688,6 +689,12 @@ struct VCB
     volatile LONG CowCheckpointSerial;
     // guards UDF_DATALOC_INFO::CowDataFrees lists
     KSPIN_LOCK CowDataLock;
+    // I/O on its way to the disk that holds only the main resource, so the
+    // mapping it went by can change meanwhile. New I/O counts in
+    // CowReads[CowReadsTurn] (cow.c).
+    KSPIN_LOCK CowReadsLock;
+    ULONG CowReadsTurn;
+    volatile LONG CowReads[2];
 
     ERESOURCE DlocResource;
     ERESOURCE DlocResource2;

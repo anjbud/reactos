@@ -1006,6 +1006,10 @@ UDFSingleAsync(_In_ PIRP_CONTEXT IrpContext, _In_ LONGLONG ByteOffset, _In_ ULON
     {
 
         CompletionRoutine = UDFSingleAsyncCompletionRoutine;
+
+        //  The caller lets go of the paging resource while this is on its way.
+
+        IrpContext->IoContext->Counted = UDFCowCountRead(IrpContext->Vcb);
     }
 
     IrpContext->IoContext->ExpectedByteCount = ByteCount;
@@ -1283,6 +1287,7 @@ UDFSingleAsyncCompletionRoutine(_In_ PDEVICE_OBJECT DeviceObject,
     //  Release the FCB resource that was held for the duration of the I/O.
     //
 
+    InterlockedDecrement(IoContext->Counted);
     ExReleaseResourceForThreadLite(IoContext->Resource, IoContext->ResourceThreadId);
 
     //

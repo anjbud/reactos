@@ -34,8 +34,8 @@
  * allocated blocks and the file's mapping is switched to them, so a crash
  * leaves the old data in place until the file entry that points to the new
  * blocks is committed. The old blocks are released only after a file entry
- * built from the new mapping has been written, and then wait two
- * checkpoints like any other free.
+ * built from the new mapping has been written, and the checkpoint that
+ * commits it frees them.
  *
  * The data goes out before the switch, while no mapping refers to the new
  * blocks, so writes to different parts of a file reach the disk at the same
@@ -82,9 +82,12 @@ typedef struct _UDF_COW
     uint8 *Stale;  // per unit bit: the other region is out of date
     uint32 DirtyUnits;
     // Frees wait two checkpoints: Pending collects them, Waiting holds the
-    // ones detached at the previous checkpoint. Guarded by BitMapResource1.
+    // ones detached at the previous checkpoint. Replaced holds file data
+    // blocks whose file entry is written; they wait for one. Guarded by
+    // BitMapResource1.
     PUDF_COW_FREE Pending;
     PUDF_COW_FREE Waiting;
+    PUDF_COW_FREE Replaced;
     PETHREAD ApplyThread;
     BOOLEAN TrimUnsupported;
     BOOLEAN BitmapUsable; // the partition has an on-disk space bitmap
@@ -118,6 +121,9 @@ UDFCowStop(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb);
 
 VOID
 UDFCowTeardown(IN PVCB Vcb);
+
+volatile LONG *
+UDFCowCountRead(IN PVCB Vcb);
 
 BOOLEAN
 UDFCowBeginEntry(IN PVCB Vcb);
