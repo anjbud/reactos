@@ -1470,19 +1470,147 @@ typedef struct _UDF_COW_RANGE
     uint32 Parts;    // recorded extents it touches
 } UDF_COW_RANGE, *PUDF_COW_RANGE;
 
-static VOID
-CowFindRange(PEXTENT_MAP Map, LONGLONG Offset, ULONG Length, uint32 BSh, PUDF_COW_RANGE Range)
+/*
+ * Marks: where every so many entries of a file's mapping start, so a write
+ * finds the entries for its range without adding up a long mapping from the
+ * beginning. They are right while DataLoc.Modified is UDF_MAPPING_MARKED.
+ * The paging resource is held to read them, and held exclusive to change
+ * them.
+ */
+#define UDF_COW_MARK_COUNT 500 // UDF_COW_MARKS fits in a page
+#define UDF_COW_MARKS_FROM 256 // entries; a shorter mapping has no marks
+
+typedef struct _UDF_COW_MARK
 {
-    uint32 pos = 0, i;
+    uint32 Index; // entry of the mapping
+    uint32 Block; // block of the file it starts at
+} UDF_COW_MARK, *PUDF_COW_MARK;
+
+typedef struct _UDF_COW_MARKS
+{
+    int64 Bytes;    // the mapping's extents add up to
+    uint32 Entries; // in the mapping, without the terminator
+    uint32 Limit;   // with more entries than this the marks are set anew
+    uint32 Count;   // marks in use; the first is the start of the file
+    UDF_COW_MARK Mark[UDF_COW_MARK_COUNT];
+} UDF_COW_MARKS, *PUDF_COW_MARKS;
+
+static uint32
+CowEntryBlocks(PEXTENT_MAP Entry, uint32 BSh)
+{
+    return ((Entry->extLength & UDF_EXTENT_LENGTH_MASK) + (1 << BSh) - 1) >> BSh;
+}
+
+/* The last mark at or before Block. */
+static PUDF_COW_MARK
+CowFindMark(PUDF_COW_MARKS Marks, uint32 Block)
+{
+    uint32 lo = 0, hi = Marks->Count, mid;
+
+    while (hi - lo > 1)
+    {
+        mid = (lo + hi) / 2;
+        if (Marks->Mark[mid].Block <= Block)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return &Marks->Mark[lo];
+}
+
+/* Set the marks evenly over the mapping. FALSE if it is too short for them or
+ * there is no memory. */
+static BOOLEAN
+CowSetMarks(PUDF_DATALOC_INFO Dloc, uint32 BSh)
+{
+    PEXTENT_MAP map = Dloc->DataLoc.Mapping;
+    PUDF_COW_MARKS marks = Dloc->CowMarks;
+    uint32 n, i, step, next = 0, block = 0;
+
+    for (n = 0; map[n].extLength & UDF_EXTENT_LENGTH_MASK; n++)
+        ;
+    if (n < UDF_COW_MARKS_FROM)
+        return FALSE;
+    if (!marks)
+    {
+        marks = (PUDF_COW_MARKS)MyAllocatePool__(NonPagedPool, sizeof(UDF_COW_MARKS));
+        if (!marks)
+            return FALSE;
+        Dloc->CowMarks = marks;
+    }
+    marks->Bytes = 0;
+    marks->Entries = n;
+    marks->Limit = 2 * n;
+    marks->Count = 0;
+    step = n / UDF_COW_MARK_COUNT + 1;
+    for (i = 0; i < n; i++)
+    {
+        if (i == next)
+        {
+            marks->Mark[marks->Count].Index = i;
+            marks->Mark[marks->Count++].Block = block;
+            next += step;
+        }
+        marks->Bytes += map[i].extLength & UDF_EXTENT_LENGTH_MASK;
+        block += CowEntryBlocks(&map[i], BSh);
+    }
+    return TRUE;
+}
+
+/* Entries [Ws, We) of the mapping, the first at block WsPos, became Count
+ * entries for the same blocks. FALSE once the mapping has twice as many
+ * entries as at its shortest since the marks were set: they can be far apart
+ * by then. */
+static BOOLEAN
+CowMoveMarks(PUDF_COW_MARKS Marks, uint32 Ws, uint32 WsPos, uint32 We, uint32 Count)
+{
+    PUDF_COW_MARK mark = &Marks->Mark[Marks->Count - 1];
+
+    for (; mark->Index > Ws; mark--)
+    {
+        if (mark->Index >= We)
+        {
+            mark->Index += Count - (We - Ws);
+            continue;
+        }
+        mark->Index = Ws;
+        mark->Block = WsPos;
+    }
+    Marks->Entries += Count - (We - Ws);
+    Marks->Limit = min(Marks->Limit, 2 * Marks->Entries);
+    return Marks->Entries <= Marks->Limit;
+}
+
+/* What UDFGetFileAllocationSize returns, with the paging resource held. */
+int64
+UDFCowAllocationSize(IN PUDF_DATALOC_INFO Dloc)
+{
+    if (Dloc->DataLoc.Modified == UDF_MAPPING_MARKED)
+        return Dloc->CowMarks->Bytes;
+    return UDFGetExtentLength(Dloc->DataLoc.Mapping);
+}
+
+static VOID
+CowFindRange(PUDF_DATALOC_INFO Dloc, LONGLONG Offset, ULONG Length, uint32 BSh, PUDF_COW_RANGE Range)
+{
+    PEXTENT_MAP map = Dloc->DataLoc.Mapping;
+    uint32 pos = 0, i = 0;
 
     RtlZeroMemory(Range, sizeof(UDF_COW_RANGE));
     Range->First = (uint32)(Offset >> BSh);
     Range->End = Range->First + ((Length + (1 << BSh) - 1) >> BSh);
-    for (i = 0; (Map[i].extLength & UDF_EXTENT_LENGTH_MASK) && pos < Range->End; i++)
+    if (Dloc->DataLoc.Modified == UDF_MAPPING_MARKED)
+    {
+        PUDF_COW_MARK mark = CowFindMark(Dloc->CowMarks, Range->First);
+
+        i = mark->Index;
+        pos = mark->Block;
+    }
+    for (; (map[i].extLength & UDF_EXTENT_LENGTH_MASK) && pos < Range->End; i++)
     {
         uint32 s = pos;
 
-        pos += ((Map[i].extLength & UDF_EXTENT_LENGTH_MASK) + (1 << BSh) - 1) >> BSh;
+        pos += CowEntryBlocks(&map[i], BSh);
         if (pos <= Range->First)
             continue;
         if (!Range->Hi)
@@ -1491,7 +1619,7 @@ CowFindRange(PEXTENT_MAP Map, LONGLONG Offset, ULONG Length, uint32 BSh, PUDF_CO
             Range->LoPos = s;
         }
         Range->Hi = i + 1;
-        if ((Map[i].extLength >> 30) != EXTENT_RECORDED_ALLOCATED)
+        if ((map[i].extLength >> 30) != EXTENT_RECORDED_ALLOCATED)
             continue;
         Range->Recorded += min(pos, Range->End) - max(s, Range->First);
         Range->Parts++;
@@ -1533,8 +1661,8 @@ CowSwitchRange(PVCB Vcb, PUDF_DATALOC_INFO Dloc, PUDF_COW_RANGE Range, PEXTENT_M
     EXTENT_MAP local[16];
     PUDF_COW_FREE node;
     uint32 lo = Range->Lo, hi = Range->Hi, BSh = Vcb->SectorShift;
-    uint32 n = 0, m, ws, we, r = 0, freed = 0, newCount = 0, room;
-    BOOLEAN grow = FALSE;
+    uint32 n = 0, m, ws, wsPos, we, r = 0, freed = 0, newCount = 0, room;
+    BOOLEAN grow = FALSE, marked = Dloc->DataLoc.Modified == UDF_MAPPING_MARKED;
 
     for (m = 0; New[m].extLength & UDF_EXTENT_LENGTH_MASK; m++)
         ;
@@ -1542,6 +1670,7 @@ CowSwitchRange(PVCB Vcb, PUDF_DATALOC_INFO Dloc, PUDF_COW_RANGE Range, PEXTENT_M
     /* The entries for the range, with one neighbour on each side so the
      * new blocks can join them. */
     ws = lo ? lo - 1 : lo;
+    wsPos = ws < lo ? Range->LoPos - CowEntryBlocks(&map[ws], BSh) : Range->LoPos;
     we = (map[hi].extLength & UDF_EXTENT_LENGTH_MASK) ? hi + 1 : hi;
     room = 3 * (hi - lo) + m + 2;
     out = room <= RTL_NUMBER_OF(local) ? local : (PEXTENT_MAP)MyAllocatePool__(NonPagedPool, room * sizeof(EXTENT_MAP));
@@ -1557,8 +1686,11 @@ CowSwitchRange(PVCB Vcb, PUDF_DATALOC_INFO Dloc, PUDF_COW_RANGE Range, PEXTENT_M
         if (r != we - ws)
         {
             /* The entries after the range move; find where they end. */
-            for (n = we; map[n].extLength & UDF_EXTENT_LENGTH_MASK; n++)
-                ;
+            if (marked)
+                n = Dloc->CowMarks->Entries;
+            else
+                for (n = we; map[n].extLength & UDF_EXTENT_LENGTH_MASK; n++)
+                    ;
             newCount = n - (we - ws) + r;
             grow = newCount + 1 > CowMapRoom(n + 1);
             if (grow)
@@ -1598,7 +1730,11 @@ CowSwitchRange(PVCB Vcb, PUDF_DATALOC_INFO Dloc, PUDF_COW_RANGE Range, PEXTENT_M
     if (out != local)
         MyFreePool__(out);
     node->Gen = InterlockedIncrement((PLONG)&Dloc->CowDataGen);
-    Dloc->DataLoc.Modified = TRUE;
+    if (marked)
+        marked = CowMoveMarks(Dloc->CowMarks, ws, wsPos, we, r);
+    if (!marked)
+        marked = CowSetMarks(Dloc, BSh);
+    Dloc->DataLoc.Modified = marked ? UDF_MAPPING_MARKED : TRUE;
     Dloc->AllocLoc.Modified = TRUE;
     if (Vcb->Cow)
         Vcb->Cow->DataBlocksMoved += Range->Recorded;
@@ -1620,7 +1756,7 @@ UDFCowPlanWrite(IN PVCB Vcb, IN PFCB Fcb, IN LONGLONG Offset, IN ULONG Length)
         !dloc->DataLoc.Mapping || dloc->DataLoc.Offset ||
         FlagOn(Fcb->FcbState, UDF_FCB_DIRECTORY | UDF_FCB_EMBEDDED_DATA | UDF_FCB_PAGING_FILE))
         return UdfWriteExclusive;
-    CowFindRange(dloc->DataLoc.Mapping, Offset, Length, Vcb->SectorShift, &range);
+    CowFindRange(dloc, Offset, Length, Vcb->SectorShift, &range);
     if (range.Recorded != range.End - range.First)
         return UdfWriteExclusive;
     if (!cow || !CowDataEligible(Vcb, Fcb) || CowRangeInMetadata(cow, dloc->DataLoc.Mapping, &range, Vcb->SectorShift))
@@ -1675,7 +1811,7 @@ UDFCowSwitchData(IN PVCB Vcb, IN PFCB Fcb, IN LONGLONG Offset, IN ULONG Length, 
 
     if (!dloc->DataLoc.Mapping || dloc->DataLoc.Offset)
         return NULL;
-    CowFindRange(dloc->DataLoc.Mapping, Offset, Length, Vcb->SectorShift, &range);
+    CowFindRange(dloc, Offset, Length, Vcb->SectorShift, &range);
     if (range.Recorded != range.End - range.First)
         return NULL;
     return CowSwitchRange(Vcb, dloc, &range, Blocks);
@@ -1701,7 +1837,7 @@ UDFCowRelocateData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb, IN LONG
     if (!cow || !Length || (Offset & (Vcb->SectorSize - 1)) || !CowDataEligible(Vcb, Fcb))
         return NULL;
     dloc = Fcb->FileInfo->Dloc;
-    CowFindRange(dloc->DataLoc.Mapping, Offset, Length, Vcb->SectorShift, &range);
+    CowFindRange(dloc, Offset, Length, Vcb->SectorShift, &range);
     if (!range.Recorded || CowRangeInMetadata(cow, dloc->DataLoc.Mapping, &range, Vcb->SectorShift))
         return NULL;
     blocks = UDFCowAllocData(IrpContext, Vcb, Fcb, range.Recorded);

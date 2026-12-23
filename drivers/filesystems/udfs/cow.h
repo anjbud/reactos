@@ -151,6 +151,9 @@ typedef enum _UDF_WRITE_PATH
 UDF_WRITE_PATH
 UDFCowPlanWrite(IN PVCB Vcb, IN struct FCB *Fcb, IN LONGLONG Offset, IN ULONG Length);
 
+int64
+UDFCowAllocationSize(IN PUDF_DATALOC_INFO Dloc);
+
 PEXTENT_MAP
 UDFCowAllocData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN struct FCB *Fcb, IN uint32 Blocks);
 

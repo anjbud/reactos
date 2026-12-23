@@ -58,13 +58,18 @@ typedef struct _EXTENT_INFO
     uint32 Offset;
     PEXTENT_MAP Mapping;
     int64 Length;     // user data
-    BOOLEAN Modified; // mapping
+    BOOLEAN Modified; // mapping; also UDF_MAPPING_MARKED
     UCHAR Flags;
     /*
     UCHAR       Reserved[2];
     PVOID       Cache;
 */
 } EXTENT_INFO, *PEXTENT_INFO;
+
+// Modified while UDF_DATALOC_INFO::CowMarks fits the mapping. Only cow.c stores
+// it. Any other change of the mapping stores TRUE and writing the file entry
+// FALSE, so the marks are never used after either.
+#define UDF_MAPPING_MARKED 2
 
 #define EXTENT_FLAG_ALLOC_STD 0x00
 #define EXTENT_FLAG_ALLOC_SEQUENTIAL 0x01
@@ -350,8 +355,10 @@ typedef struct _UDF_DATALOC_INFO
     released once a file entry built from the new mapping is written.
     CowDataGen counts mapping changes; CowDataGenBuilt is the generation
     the cached file entry's allocation descriptors were built from.
+    CowMarks tells where the parts of a long mapping start.
 */
     struct _UDF_COW_FREE *CowDataFrees;
+    struct _UDF_COW_MARKS *CowMarks;
     volatile LONG CowDataGen;
     LONG CowDataGenBuilt;
     volatile LONG CowDataFlushSerial;

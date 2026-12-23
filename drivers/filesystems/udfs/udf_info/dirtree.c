@@ -1641,6 +1641,14 @@ UDFStoreDloc(IN PVCB Vcb, IN PUDF_FILE_INFO fi, IN uint32 Lba)
     return STATUS_SUCCESS;
 } // end UDFStoreDloc()
 
+static void
+UDFFreeDlocMemory(IN PUDF_DATALOC_INFO Dloc)
+{
+    if (Dloc->CowMarks)
+        MyFreePool__(Dloc->CowMarks);
+    MyFreePool__(Dloc);
+}
+
 /*
     Remove unreferenced FE location from cache & free allocated memory
     This routine must be invoked when there are no more opened files
@@ -1670,7 +1678,7 @@ UDFRemoveDloc(IN PVCB Vcb, IN PUDF_DATALOC_INFO Dloc)
     Vcb->DlocFreeHint = min(Vcb->DlocFreeHint, (ULONG)i);
     UDFReleaseResource(&(Vcb->DlocResource));
     UDFReleaseDirectoryFECheckpoint(Vcb, Dloc);
-    MyFreePool__(Dloc);
+    UDFFreeDlocMemory(Dloc);
     return STATUS_SUCCESS;
 } // end UDFRemoveDloc()
 
@@ -1728,7 +1736,7 @@ UDFFreeDloc(IN PVCB Vcb, IN PUDF_DATALOC_INFO Dloc)
     }
     UDFReleaseResource(&(Vcb->DlocResource));
     UDFReleaseDirectoryFECheckpoint(Vcb, Dloc);
-    MyFreePool__(Dloc);
+    UDFFreeDlocMemory(Dloc);
 } // end UDFFreeDloc()
 
 /*
@@ -1766,7 +1774,7 @@ UDFReleaseDlocList(IN PVCB Vcb)
         if (Vcb->DlocList[i].Dloc)
         {
             UDFReleaseDirectoryFECheckpoint(Vcb, Vcb->DlocList[i].Dloc);
-            MyFreePool__(Vcb->DlocList[i].Dloc);
+            UDFFreeDlocMemory(Vcb->DlocList[i].Dloc);
         }
     }
     MyFreePool__(Vcb->DlocLbaIndex);

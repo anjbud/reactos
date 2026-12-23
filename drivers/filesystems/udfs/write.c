@@ -145,7 +145,7 @@ UDFWriteNonCachedData(
             {
                 // The write leaves the sizes as they are now.
 
-                ASize = UDFGetFileAllocationSize(Vcb, Fcb->FileInfo);
+                ASize = UDFCowAllocationSize(Fcb->FileInfo->Dloc);
                 UDFSetFileSizeInDirNdx(Vcb, Fcb->FileInfo, &ASize);
             }
             if (Path == UdfWriteNewBlocks)

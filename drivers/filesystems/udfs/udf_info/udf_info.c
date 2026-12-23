@@ -1210,6 +1210,7 @@ UDFWriteFile__(IN PIRP_CONTEXT IrpContext,
               UDFIsADirectory(FileInfo) ? "DIR" : "FILE",
               WasInIcb ? "In-Icb" : "",
               Vcb->LowFreeSpace ? "LowSpace" : ""));
+    Dloc->DataLoc.Modified = TRUE; // the mapping can change even if this fails
     status = UDFResizeExtent(IrpContext, Vcb, DataPartNum, t, FALSE, &(Dloc->DataLoc));
     ExtPrint(("  DataLoc Offs %x, Len %I64x\n", Dloc->DataLoc.Offset, Dloc->DataLoc.Length));
     AdPrint(("UDFWriteFile__ (2) FileInfo %x, ExtInfo %x, Mapping %x\n",
