@@ -83,9 +83,19 @@ UDFUnlockWriteRange(PFCB Fcb, PUDF_WRITE_RANGE Range)
 
 /*
  * Write the data of a non-cached write, with the main resource held and the
- * buffer locked. The paging resource is held exclusive throughout:
- * UDFMarkAllocatedAsRecorded may free and replace the mapping others would be
- * reading, and copy-on-write edits it.
+ * buffer locked. Writes to different parts of a file reach the disk at the
+ * same time; only writes that overlap wait for each other.
+ *
+ * Recorded data that copy-on-write protects goes to newly allocated blocks.
+ * No mapping refers to those yet, so the paging resource isn't held while the
+ * data is written. It is then taken exclusive to switch the range to them,
+ * which waits for whoever is reading the mapping. If the data can't be
+ * written, the file keeps its old blocks.
+ *
+ * Other writes over recorded data go in place with the paging resource held
+ * shared. A write that changes what is recorded, or whose data is in the file
+ * entry, holds it exclusive throughout: UDFMarkAllocatedAsRecorded may free
+ * and replace the mapping others would be reading.
  *
  * CcSetFileSizes can flush the file from a thread that is changing its size
  * and holds both of its resources. Such a write takes no range, since waiting
@@ -105,6 +115,8 @@ UDFWriteNonCachedData(
     PUDF_DATALOC_INFO Dloc;
     struct UDF_IO_CONTEXT LocalIoContext;
     UDF_WRITE_RANGE WriteRange;
+    UDF_WRITE_PATH Path = UdfWriteExclusive;
+    PEXTENT_MAP NewBlocks = NULL;
     PUDF_COW_FREE Replaced = NULL;
     BOOLEAN Nested = ExIsResourceAcquiredExclusiveLite(Fcb->Header.PagingIoResource);
     BOOLEAN PagingIoResourceAcquired = FALSE;
@@ -123,26 +135,80 @@ UDFWriteNonCachedData(
         IrpContext->IoContext = &LocalIoContext;
         ClearFlag(IrpContext->Flags, IRP_CONTEXT_FLAG_ALLOC_IO);
 
+        if (!Nested)
+        {
+            UDFAcquirePagingIoShared(IrpContext, Fcb);
+            PagingIoResourceAcquired = TRUE;
+
+            Path = UDFCowPlanWrite(Vcb, Fcb, StartingOffset, ByteCount);
+            if (Path != UdfWriteExclusive)
+            {
+                // The write leaves the sizes as they are now.
+
+                ASize = UDFGetFileAllocationSize(Vcb, Fcb->FileInfo);
+                UDFSetFileSizeInDirNdx(Vcb, Fcb->FileInfo, &ASize);
+            }
+            if (Path == UdfWriteNewBlocks)
+            {
+                NewBlocks =
+                    UDFCowAllocData(IrpContext, Vcb, Fcb, (ByteCount + Vcb->SectorSize - 1) >> Vcb->SectorShift);
+                if (!NewBlocks)
+                    Path = UdfWriteInPlace; // no room for a copy
+            }
+            if (Path == UdfWriteInPlace)
+            {
+                Status = UDFNonCachedIo(IrpContext, Fcb, StartingOffset, ByteCount);
+                *NumberBytesWritten = (ULONG)Irp->IoStatus.Information;
+                _SEH2_LEAVE;
+            }
+
+            UDFReleasePagingIo(IrpContext, Fcb);
+            PagingIoResourceAcquired = FALSE;
+        }
+
+        if (Path == UdfWriteNewBlocks)
+        {
+            LocalIoContext.Mapping = NewBlocks;
+            LocalIoContext.MappingOffset = StartingOffset;
+            Status = UDFNonCachedIo(IrpContext, Fcb, StartingOffset, ByteCount);
+            LocalIoContext.Mapping = NULL;
+            *NumberBytesWritten = (ULONG)Irp->IoStatus.Information;
+            if (!NT_SUCCESS(Status))
+                _SEH2_LEAVE;
+        }
+
         UDFAcquirePagingIoExclusive(IrpContext, Fcb);
         PagingIoResourceAcquired = TRUE;
 
-        if (Fcb->FcbState & UDF_FCB_EMBEDDED_DATA)
+        if (Path == UdfWriteNewBlocks)
         {
-            //  In-ICB (embedded) data: write via extent walker
-            //  (data lives inside the ICB sector, no disk extent to dispatch).
-
-            Status = UDFWriteFile__(
-                IrpContext, Vcb, Fcb->FileInfo, StartingOffset, ByteCount, FALSE, (PCHAR)SystemBuffer,
-                NumberBytesWritten);
+            Replaced = UDFCowSwitchData(Vcb, Fcb, StartingOffset, ByteCount, NewBlocks);
+            if (Replaced)
+                NewBlocks = NULL;
+            else
+                Path = UdfWriteExclusive;
         }
-        else
+
+        if (Path == UdfWriteExclusive)
         {
-            /* File data copy-on-write: put recorded data being
-             * overwritten in new blocks (cow.c). */
-            if (Vcb->Cow)
-                Replaced = UDFCowRelocateData(IrpContext, Vcb, Fcb, StartingOffset, ByteCount);
-            Status = UDFNonCachedIo(IrpContext, Fcb, StartingOffset, ByteCount);
-            *NumberBytesWritten = (ULONG)Irp->IoStatus.Information;
+            if (Fcb->FcbState & UDF_FCB_EMBEDDED_DATA)
+            {
+                //  In-ICB (embedded) data: write via extent walker
+                //  (data lives inside the ICB sector, no disk extent to dispatch).
+
+                Status = UDFWriteFile__(
+                    IrpContext, Vcb, Fcb->FileInfo, StartingOffset, ByteCount, FALSE, (PCHAR)SystemBuffer,
+                    NumberBytesWritten);
+            }
+            else
+            {
+                /* File data copy-on-write: put recorded data being
+                 * overwritten in new blocks (cow.c). */
+                if (Vcb->Cow)
+                    Replaced = UDFCowRelocateData(IrpContext, Vcb, Fcb, StartingOffset, ByteCount);
+                Status = UDFNonCachedIo(IrpContext, Fcb, StartingOffset, ByteCount);
+                *NumberBytesWritten = (ULONG)Irp->IoStatus.Information;
+            }
         }
 
         Dloc = Fcb->FileInfo->Dloc;
@@ -171,11 +237,16 @@ UDFWriteNonCachedData(
             KeLeaveCriticalRegion();
         }
 
-        ASize = UDFGetFileAllocationSize(Vcb, Fcb->FileInfo);
-        UDFSetFileSizeInDirNdx(Vcb, Fcb->FileInfo, &ASize);
+        if (Path == UdfWriteExclusive)
+        {
+            ASize = UDFGetFileAllocationSize(Vcb, Fcb->FileInfo);
+            UDFSetFileSizeInDirNdx(Vcb, Fcb->FileInfo, &ASize);
+        }
     }
     _SEH2_FINALLY
     {
+        if (NewBlocks)
+            UDFCowDiscardData(Vcb, NewBlocks);
         if (PagingIoResourceAcquired)
             UDFReleasePagingIo(IrpContext, Fcb);
         IrpContext->IoContext = NULL;

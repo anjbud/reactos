@@ -103,6 +103,12 @@ struct UDF_IO_CONTEXT
     /* Physical transfer length; independent of the logical async result. */
     ULONG ExpectedByteCount;
 
+    //  Blocks to use for file data from offset MappingOffset on instead of
+    //  the file's own mapping, or NULL (copy-on-write, see UDFWriteNonCachedData).
+
+    PEXTENT_MAP Mapping;
+    LONGLONG MappingOffset;
+
     union
     {
 

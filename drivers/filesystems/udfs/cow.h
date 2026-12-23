@@ -34,6 +34,10 @@
  * blocks is committed. The old blocks are released only after a file entry
  * built from the new mapping has been written, and then wait two
  * checkpoints like any other free.
+ *
+ * The data goes out before the switch, while no mapping refers to the new
+ * blocks, so writes to different parts of a file reach the disk at the same
+ * time; the paging resource is held exclusive only for the switch.
  */
 
 #define UDF_COW_UNIT_BLOCKS 8     // 4 KB units with 512-byte blocks
@@ -127,6 +131,26 @@ UDFCowIo(IN PIRP_CONTEXT IrpContext,
 
 BOOLEAN
 UDFCowDeferFree(IN PVCB Vcb, IN PEXTENT_MAP Map);
+
+/* How a non-cached write goes to the disk (UDFWriteNonCachedData). */
+typedef enum _UDF_WRITE_PATH
+{
+    UdfWriteExclusive, // changes what is recorded: paging held exclusive
+    UdfWriteInPlace,   // over its recorded blocks: paging held shared
+    UdfWriteNewBlocks  // to new blocks, then switch the mapping to them
+} UDF_WRITE_PATH;
+
+UDF_WRITE_PATH
+UDFCowPlanWrite(IN PVCB Vcb, IN struct FCB *Fcb, IN LONGLONG Offset, IN ULONG Length);
+
+PEXTENT_MAP
+UDFCowAllocData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN struct FCB *Fcb, IN uint32 Blocks);
+
+VOID
+UDFCowDiscardData(IN PVCB Vcb, IN PEXTENT_MAP Blocks);
+
+PUDF_COW_FREE
+UDFCowSwitchData(IN PVCB Vcb, IN struct FCB *Fcb, IN LONGLONG Offset, IN ULONG Length, IN PEXTENT_MAP Blocks);
 
 PUDF_COW_FREE
 UDFCowRelocateData(IN PIRP_CONTEXT IrpContext,

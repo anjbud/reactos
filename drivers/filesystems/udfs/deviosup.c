@@ -463,7 +463,13 @@ UDFLookupAllocation(_In_ PIRP_CONTEXT IrpContext,
     uint32 SectorOff, Flags, Index;
     SIZE_T AvailLength;
 
-    UNREFERENCED_PARAMETER(IrpContext);
+    //  A request can bring the blocks for its data with it.
+
+    if (IrpContext->IoContext->Mapping)
+    {
+        Extent = IrpContext->IoContext->Mapping;
+        FileOffset -= IrpContext->IoContext->MappingOffset;
+    }
 
     uint32 Lba =
         UDFExtentOffsetToLba(Vcb, Extent, FileOffset, &SectorOff, &AvailLength, &Flags, &Index);

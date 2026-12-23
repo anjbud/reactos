@@ -1105,6 +1105,8 @@ _Requires_lock_held_(_Global_critical_region_)
 #define UDFAcquirePagingIoExclusive(IC, F)                                                         \
     UDFAcquireResource((IC), (F)->Header.PagingIoResource, FALSE, AcquireExclusive)
 
+#define UDFAcquirePagingIoShared(IC, F) UDFAcquireResource((IC), (F)->Header.PagingIoResource, FALSE, AcquireShared)
+
 #define UDFReleasePagingIo(IC, F) ExReleaseResourceLite((F)->Header.PagingIoResource)
 
 inline ULONG

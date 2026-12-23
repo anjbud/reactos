@@ -1565,10 +1565,34 @@ CowSwitchRange(PVCB Vcb, PUDF_DATALOC_INFO Dloc, PUDF_COW_RANGE Range, PEXTENT_M
     return node;
 }
 
-/* New blocks for file data, marked recorded, or NULL if there is no room. No
- * mapping refers to them yet. */
-static PEXTENT_MAP
-CowAllocData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb, IN uint32 Blocks)
+/*
+ * How a non-cached write of [Offset, Offset + Length) goes to the disk.
+ * Called with the paging resource held, shared or exclusive.
+ */
+UDF_WRITE_PATH
+UDFCowPlanWrite(IN PVCB Vcb, IN PFCB Fcb, IN LONGLONG Offset, IN ULONG Length)
+{
+    PUDF_COW cow = Vcb->Cow;
+    PUDF_DATALOC_INFO dloc;
+    UDF_COW_RANGE range;
+
+    if (!Length || (Offset & (Vcb->SectorSize - 1)) || !Fcb->FileInfo || !(dloc = Fcb->FileInfo->Dloc) ||
+        !dloc->DataLoc.Mapping || dloc->DataLoc.Offset ||
+        FlagOn(Fcb->FcbState, UDF_FCB_DIRECTORY | UDF_FCB_EMBEDDED_DATA | UDF_FCB_PAGING_FILE))
+        return UdfWriteExclusive;
+    CowFindRange(dloc->DataLoc.Mapping, Offset, Length, Vcb->SectorShift, &range);
+    if (range.Recorded != range.End - range.First)
+        return UdfWriteExclusive;
+    if (!cow || !CowDataEligible(Vcb, Fcb) || CowRangeInMetadata(cow, dloc->DataLoc.Mapping, &range, Vcb->SectorShift))
+        return UdfWriteInPlace;
+    return UdfWriteNewBlocks;
+}
+
+/* Blocks for a write to put file data in, marked recorded so the write can
+ * use them as they are. NULL if there is no room. No mapping refers to
+ * them yet: hand them to UDFCowSwitchData or UDFCowDiscardData. */
+PEXTENT_MAP
+UDFCowAllocData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb, IN uint32 Blocks)
 {
     EXTENT_INFO alloc = {0};
     uint32 ref = Vcb->MetadataPhysRef, i;
@@ -1589,25 +1613,41 @@ CowAllocData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb, IN uint32 Blo
 }
 
 /* Give back blocks no mapping was switched to. */
-static VOID
-CowDiscardData(IN PVCB Vcb, IN PEXTENT_MAP Blocks)
+VOID
+UDFCowDiscardData(IN PVCB Vcb, IN PEXTENT_MAP Blocks)
 {
     UDFMarkSpaceAsXXX(Vcb, 0, Blocks, AS_DISCARDED);
     MyFreePool__(Blocks);
 }
 
 /*
+ * Called with the paging resource held exclusive, once the data of a write
+ * of [Offset, Offset + Length) is in Blocks. Points that part of the file to
+ * them and returns the blocks it replaced, for UDFCowRelocateDone. NULL when
+ * the mapping stays as it was, because there was no memory or the range is
+ * no longer all recorded; Blocks then still belong to the caller.
+ */
+PUDF_COW_FREE
+UDFCowSwitchData(IN PVCB Vcb, IN PFCB Fcb, IN LONGLONG Offset, IN ULONG Length, IN PEXTENT_MAP Blocks)
+{
+    PUDF_DATALOC_INFO dloc = Fcb->FileInfo->Dloc;
+    UDF_COW_RANGE range;
+
+    if (!dloc->DataLoc.Mapping || dloc->DataLoc.Offset)
+        return NULL;
+    CowFindRange(dloc->DataLoc.Mapping, Offset, Length, Vcb->SectorShift, &range);
+    if (range.Recorded != range.End - range.First)
+        return NULL;
+    return CowSwitchRange(Vcb, dloc, &range, Blocks);
+}
+
+/*
  * Called with the paging resource held exclusive, before a non-cached
- * write of [Offset, Offset + Length). Moves the recorded part of that range
- * to new blocks so the write does not overwrite data the last checkpoint
- * still points to. Returns the replaced blocks, to be handed to
- * UDFCowRelocateDone after the write, or NULL when nothing moved (the
- * write then goes in place as before).
- *
- * Only the entries for the range change: they are edited in the mapping's
- * own buffer, which moves to a larger one only when they outgrow the room
- * CowMapRoom knows it has. A map whose entry count goes back and forth
- * across an eighth step can move while its buffer still had room.
+ * write of [Offset, Offset + Length) that isn't all recorded yet. Moves the
+ * recorded part of that range to new blocks so the write does not overwrite
+ * data the last checkpoint still points to. Returns the replaced blocks, to
+ * be handed to UDFCowRelocateDone after the write, or NULL when nothing moved
+ * (the write then goes in place).
  */
 PUDF_COW_FREE
 UDFCowRelocateData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb, IN LONGLONG Offset, IN ULONG Length)
@@ -1624,12 +1664,12 @@ UDFCowRelocateData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb, IN LONG
     CowFindRange(dloc->DataLoc.Mapping, Offset, Length, Vcb->SectorShift, &range);
     if (!range.Recorded || CowRangeInMetadata(cow, dloc->DataLoc.Mapping, &range, Vcb->SectorShift))
         return NULL;
-    blocks = CowAllocData(IrpContext, Vcb, Fcb, range.Recorded);
+    blocks = UDFCowAllocData(IrpContext, Vcb, Fcb, range.Recorded);
     if (!blocks)
         return NULL; // no room for a copy: write in place
     old = CowSwitchRange(Vcb, dloc, &range, blocks);
     if (!old)
-        CowDiscardData(Vcb, blocks);
+        UDFCowDiscardData(Vcb, blocks);
     return old;
 }
 
