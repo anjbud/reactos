@@ -17,7 +17,12 @@
  *
  * Vcb->CowEntryResource keeps a checkpoint out while a file entry is written
  * in parts (UDFCowBeginEntry). A checkpoint takes it exclusive before
- * CowResource and never waits for BitMapResource1 while it holds it. */
+ * CowResource and never waits for BitMapResource1 while it holds it.
+ *
+ * Vcb->MetadataGrowResource comes after a file's resources and before those
+ * three. Copy-on-write goes off, and on again after the metadata area grew,
+ * with it held exclusive, so Vcb->Cow stays what it is for whoever holds it
+ * shared. */
 
 static VOID
 CowLock(PVCB Vcb, BOOLEAN Exclusive)
@@ -587,8 +592,8 @@ CowCheckpointLocked(PIRP_CONTEXT IrpContext, PVCB Vcb, PUDF_COW Cow)
     return status;
 }
 
-NTSTATUS
-UDFCowCheckpoint(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN BOOLEAN ApplyAllFrees)
+static NTSTATUS
+CowCheckpoint(PIRP_CONTEXT IrpContext, PVCB Vcb)
 {
     PUDF_COW cow = Vcb->Cow;
     PUDF_COW_FREE ready;
@@ -600,15 +605,7 @@ UDFCowCheckpoint(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN BOOLEAN ApplyAllFre
      * the sector write that dropped the reference is committed first. */
     UDFAcquireResourceExclusive(&(Vcb->BitMapResource1), TRUE);
     ready = cow->Waiting;
-    if (ApplyAllFrees)
-    {
-        ready = CowJoin(ready, cow->Pending);
-        cow->Waiting = NULL;
-    }
-    else
-    {
-        cow->Waiting = cow->Pending;
-    }
+    cow->Waiting = cow->Pending;
     cow->Pending = NULL;
     UDFReleaseResource(&(Vcb->BitMapResource1));
 
@@ -720,7 +717,7 @@ CowThread(PVOID Context)
         KeEnterCriticalRegion();
         held = CowQuiesce(Vcb, cow);
         if (!cow->Stop)
-            (VOID) UDFCowCheckpoint(&irpContext, Vcb, FALSE);
+            (VOID) CowCheckpoint(&irpContext, Vcb);
         if (held)
             ExReleaseResourceLite(&Vcb->VcbResource);
         KeLeaveCriticalRegion();
@@ -747,7 +744,9 @@ UDFCowSync(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb)
         ExAcquireResourceExclusiveLite(&Vcb->VcbResource, TRUE);
         held = TRUE;
     }
-    status = UDFCowCheckpoint(IrpContext, Vcb, FALSE);
+    UDFAcquireResourceShared(&(Vcb->MetadataGrowResource), TRUE);
+    status = CowCheckpoint(IrpContext, Vcb);
+    UDFReleaseResource(&(Vcb->MetadataGrowResource));
     if (held)
         ExReleaseResourceLite(&Vcb->VcbResource);
     KeLeaveCriticalRegion();
@@ -1256,13 +1255,8 @@ UDFCowWiden(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN uint32 Blocks)
     return STATUS_SUCCESS;
 }
 
-/*
- * Commit what is buffered, move the disk back to the home region, free the
- * second region and turn copy-on-write off. Used before a full volume
- * flush and before the Metadata File grows, since both rewrite its FEs.
- */
-NTSTATUS
-UDFCowStop(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb)
+static NTSTATUS
+CowStopHeld(PIRP_CONTEXT IrpContext, PVCB Vcb)
 {
     PUDF_COW cow = Vcb->Cow;
     PUDF_COW_FREE all;
@@ -1272,16 +1266,19 @@ UDFCowStop(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb)
 
     if (!cow)
         return STATUS_SUCCESS;
-    if (ExIsResourceAcquiredExclusiveLite(&Vcb->BitMapResource1))
-        return STATUS_CANT_WAIT;
     CowStopThread(cow);
 
-    status = UDFCowCheckpoint(IrpContext, Vcb, FALSE);
+    status = CowCheckpoint(IrpContext, Vcb);
     if (!NT_SUCCESS(status))
         return status;
 
+    /* Other threads can have written metadata since. That is only in memory,
+     * so commit it too, and turn copy-on-write off before there is more. */
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&Vcb->CowEntryResource, TRUE);
     CowLock(Vcb, TRUE);
-    if (cow->Region != 0)
+    status = CowCheckpointLocked(IrpContext, Vcb, cow);
+    if (NT_SUCCESS(status) && cow->Region != 0)
     {
         scratch = (int8 *)MyAllocatePool__(NonPagedPool, cow->UnitBytes);
         status = scratch ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
@@ -1297,18 +1294,17 @@ UDFCowStop(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb)
             MyFreePool__(scratch);
         if (NT_SUCCESS(status))
             status = CowCommit(IrpContext, Vcb, cow, 0);
-        if (cow->Region != 0)
-        {
-            CowUnlock(Vcb);
-            return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
-        }
     }
+    if (!cow->DirtyUnits && cow->Region == 0)
+        Vcb->Cow = NULL;
     CowUnlock(Vcb);
+    ExReleaseResourceLite(&Vcb->CowEntryResource);
+    KeLeaveCriticalRegion();
+    if (Vcb->Cow)
+        return NT_SUCCESS(status) ? STATUS_UNSUCCESSFUL : status;
 
+    /* Frees that found it on had this lock; they are all in the lists now. */
     UDFAcquireResourceExclusive(&(Vcb->BitMapResource1), TRUE);
-    CowLock(Vcb, TRUE);
-    Vcb->Cow = NULL;
-    CowUnlock(Vcb);
     all = CowJoin(cow->Waiting, cow->Pending);
     cow->Waiting = cow->Pending = NULL;
     UDFReleaseResource(&(Vcb->BitMapResource1));
@@ -1320,6 +1316,24 @@ UDFCowStop(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb)
               (ULONG)cow->Checkpoints,
               (ULONG)cow->DataBlocksMoved));
     CowFree(cow);
+    return status;
+}
+
+/*
+ * Commit what is buffered, move the disk back to the home region, free the
+ * second region and turn copy-on-write off. Used before a full volume
+ * flush and before the Metadata File grows, since both rewrite its FEs.
+ */
+NTSTATUS
+UDFCowStop(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb)
+{
+    NTSTATUS status;
+
+    if (ExIsResourceAcquiredExclusiveLite(&Vcb->BitMapResource1))
+        return Vcb->Cow ? STATUS_CANT_WAIT : STATUS_SUCCESS;
+    UDFAcquireResourceExclusive(&(Vcb->MetadataGrowResource), TRUE);
+    status = CowStopHeld(IrpContext, Vcb);
+    UDFReleaseResource(&(Vcb->MetadataGrowResource));
     return status;
 }
 
@@ -1902,7 +1916,7 @@ CowSwitchRange(PVCB Vcb, PUDF_DATALOC_INFO Dloc, PUDF_COW_RANGE Range, PEXTENT_M
 UDF_WRITE_PATH
 UDFCowPlanWrite(IN PVCB Vcb, IN PFCB Fcb, IN LONGLONG Offset, IN ULONG Length)
 {
-    PUDF_COW cow = Vcb->Cow;
+    UDF_WRITE_PATH path = UdfWriteInPlace;
     PUDF_DATALOC_INFO dloc;
     UDF_COW_RANGE range;
 
@@ -1913,9 +1927,13 @@ UDFCowPlanWrite(IN PVCB Vcb, IN PFCB Fcb, IN LONGLONG Offset, IN ULONG Length)
     CowFindRange(dloc, Offset, Length, Vcb->SectorShift, &range);
     if (range.Recorded != range.End - range.First)
         return UdfWriteExclusive;
-    if (!cow || !CowDataEligible(Vcb, Fcb) || CowRangeInMetadata(cow, dloc->DataLoc.Mapping, &range, Vcb->SectorShift))
-        return UdfWriteInPlace;
-    return UdfWriteNewBlocks;
+    /* While copy-on-write is off for the metadata area to grow, this waits
+     * until it is on again. */
+    UDFAcquireResourceShared(&(Vcb->MetadataGrowResource), TRUE);
+    if (CowDataEligible(Vcb, Fcb) && !CowRangeInMetadata(Vcb->Cow, dloc->DataLoc.Mapping, &range, Vcb->SectorShift))
+        path = UdfWriteNewBlocks;
+    UDFReleaseResource(&(Vcb->MetadataGrowResource));
+    return path;
 }
 
 /* Blocks for a write to put file data in, marked recorded so the write can
@@ -1962,13 +1980,17 @@ UDFCowSwitchData(IN PVCB Vcb, IN PFCB Fcb, IN LONGLONG Offset, IN ULONG Length, 
 {
     PUDF_DATALOC_INFO dloc = Fcb->FileInfo->Dloc;
     UDF_COW_RANGE range;
+    PUDF_COW_FREE old;
 
     if (!dloc->DataLoc.Mapping || dloc->DataLoc.Offset)
         return NULL;
     CowFindRange(dloc, Offset, Length, Vcb->SectorShift, &range);
     if (range.Recorded != range.End - range.First)
         return NULL;
-    return CowSwitchRange(Vcb, dloc, &range, Blocks);
+    UDFAcquireResourceShared(&(Vcb->MetadataGrowResource), TRUE);
+    old = CowSwitchRange(Vcb, dloc, &range, Blocks);
+    UDFReleaseResource(&(Vcb->MetadataGrowResource));
+    return old;
 }
 
 /*
@@ -1982,22 +2004,29 @@ UDFCowSwitchData(IN PVCB Vcb, IN PFCB Fcb, IN LONGLONG Offset, IN ULONG Length, 
 PUDF_COW_FREE
 UDFCowRelocateData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb, IN LONGLONG Offset, IN ULONG Length)
 {
-    PUDF_COW cow = Vcb->Cow;
-    PUDF_DATALOC_INFO dloc;
+    PUDF_DATALOC_INFO dloc = Fcb->FileInfo->Dloc;
     UDF_COW_RANGE range;
     PEXTENT_MAP blocks;
     PUDF_COW_FREE old;
+    BOOLEAN move = FALSE;
 
-    if (!cow || !Length || (Offset & (Vcb->SectorSize - 1)) || !CowDataEligible(Vcb, Fcb))
+    if (!Length || (Offset & (Vcb->SectorSize - 1)))
         return NULL;
-    dloc = Fcb->FileInfo->Dloc;
-    CowFindRange(dloc, Offset, Length, Vcb->SectorShift, &range);
-    if (!range.Recorded || CowRangeInMetadata(cow, dloc->DataLoc.Mapping, &range, Vcb->SectorShift))
+    UDFAcquireResourceShared(&(Vcb->MetadataGrowResource), TRUE);
+    if (CowDataEligible(Vcb, Fcb))
+    {
+        CowFindRange(dloc, Offset, Length, Vcb->SectorShift, &range);
+        move = range.Recorded && !CowRangeInMetadata(Vcb->Cow, dloc->DataLoc.Mapping, &range, Vcb->SectorShift);
+    }
+    UDFReleaseResource(&(Vcb->MetadataGrowResource));
+    if (!move)
         return NULL;
     blocks = UDFCowAllocData(IrpContext, Vcb, Fcb, range.Recorded);
     if (!blocks)
         return NULL; // no room for a copy: write in place
+    UDFAcquireResourceShared(&(Vcb->MetadataGrowResource), TRUE);
     old = CowSwitchRange(Vcb, dloc, &range, blocks);
+    UDFReleaseResource(&(Vcb->MetadataGrowResource));
     if (!old)
         UDFCowDiscardData(Vcb, blocks);
     return old;

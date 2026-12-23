@@ -680,12 +680,9 @@ UDFFlushVolume(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN ULONG FlushFlags)
         if (FlushFlags & UDF_FLUSH_FLAGS_LITE)
         {
             UDFPrint(("  Lite flush, keep Modified=%d.\n", Vcb->Modified));
-            if (Vcb->Cow)
-            {
-                Status = UDFCowCheckpoint(IrpContext, Vcb, FALSE);
-                if (!NT_SUCCESS(Status))
-                    return Status;
-            }
+            Status = UDFCowSync(IrpContext, Vcb);
+            if (!NT_SUCCESS(Status))
+                return Status;
         }
         else
         {

@@ -677,7 +677,8 @@ struct VCB
     // a resource to protect the fields contained within the VCB
     ERESOURCE VcbResource;
     ERESOURCE BitMapResource1;
-    // serializes growth of the UDF 2.50 metadata file
+    // serializes growth of the UDF 2.50 metadata file; held shared by whoever
+    // needs copy-on-write to stay on meanwhile (cow.c)
     ERESOURCE MetadataGrowResource;
     // copy-on-write of the metadata partition (cow.c)
     ERESOURCE CowResource;

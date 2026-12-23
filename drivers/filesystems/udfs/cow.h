@@ -119,9 +119,6 @@ UDFCowStop(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb);
 VOID
 UDFCowTeardown(IN PVCB Vcb);
 
-NTSTATUS
-UDFCowCheckpoint(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN BOOLEAN ApplyAllFrees);
-
 BOOLEAN
 UDFCowBeginEntry(IN PVCB Vcb);
 

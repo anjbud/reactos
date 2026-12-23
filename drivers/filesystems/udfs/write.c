@@ -204,8 +204,7 @@ UDFWriteNonCachedData(
             {
                 /* File data copy-on-write: put recorded data being
                  * overwritten in new blocks (cow.c). */
-                if (Vcb->Cow)
-                    Replaced = UDFCowRelocateData(IrpContext, Vcb, Fcb, StartingOffset, ByteCount);
+                Replaced = UDFCowRelocateData(IrpContext, Vcb, Fcb, StartingOffset, ByteCount);
                 Status = UDFNonCachedIo(IrpContext, Fcb, StartingOffset, ByteCount);
                 *NumberBytesWritten = (ULONG)Irp->IoStatus.Information;
             }
