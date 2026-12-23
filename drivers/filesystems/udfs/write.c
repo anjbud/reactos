@@ -258,6 +258,17 @@ UDFWriteNonCachedData(
     return Status;
 } // end UDFWriteNonCachedData()
 
+/*
+ * Rule 3 in UDFCommonWrite: a write that goes past the valid data has the file
+ * to itself until it is done, so the sizes it goes by stay true. Two at once
+ * could cut off the end the other just added or zero the data it wrote.
+ */
+static BOOLEAN
+UDFWriteNeedsWholeFile(PFCB Fcb, LONGLONG StartingOffset, ULONG ByteCount, BOOLEAN WriteToEOF)
+{
+    return WriteToEOF || StartingOffset + ByteCount > Fcb->Header.ValidDataLength.QuadPart;
+}
+
 /*************************************************************************
 *
 * Function: UDFCommonWrite()
@@ -737,6 +748,14 @@ UDFCommonWrite(PIRP_CONTEXT IrpContext, PIRP Irp)
                     {
                         try_return(Status = STATUS_PENDING);
                     }
+                    if (UDFWriteNeedsWholeFile(Fcb, StartingOffset, TruncatedLength, WriteToEOF))
+                    {
+                        UDFReleaseResource(&Fcb->FcbNonpaged->FcbResource);
+                        if (!UDFAcquireResourceExclusive(&Fcb->FcbNonpaged->FcbResource, Wait))
+                        {
+                            try_return(Status = STATUS_PENDING);
+                        }
+                    }
                     MainResourceAcquired = TRUE;
                 }
             }
@@ -764,7 +783,8 @@ UDFCommonWrite(PIRP_CONTEXT IrpContext, PIRP Irp)
                         }
                         // Recheck under the lock in case the storage mode changed
                         // while we waited. Never upgrade a held shared resource.
-                        if (Fcb->FcbState & UDF_FCB_EMBEDDED_DATA)
+                        if ((Fcb->FcbState & UDF_FCB_EMBEDDED_DATA) ||
+                            UDFWriteNeedsWholeFile(Fcb, StartingOffset, TruncatedLength, WriteToEOF))
                         {
                             UDFReleaseResource(&Fcb->FcbNonpaged->FcbResource);
                             if (!UDFAcquireResourceExclusive(&Fcb->FcbNonpaged->FcbResource, Wait))
@@ -776,6 +796,10 @@ UDFCommonWrite(PIRP_CONTEXT IrpContext, PIRP Irp)
                     MainResourceAcquired = TRUE;
                 }
             }
+
+            // The end may have moved while we waited for the file.
+            if (WriteToEOF)
+                StartingOffset = Fcb->Header.FileSize.QuadPart;
         }
 
         if (!Ccb || !FlagOn(Ccb->Flags, CCB_FLAG_DISMOUNT_ON_CLOSE))
