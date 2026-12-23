@@ -125,6 +125,8 @@ Return Value:
     ExInitializeFastMutex(&FcbNonpaged->FcbMutex);
     ExInitializeFastMutex(&FcbNonpaged->AdvancedFcbHeaderMutex);
     ExInitializeFastMutex(&FcbNonpaged->FcbFastMutex);
+    InitializeListHead(&FcbNonpaged->WriteRanges);
+    KeInitializeSpinLock(&FcbNonpaged->WriteRangesLock);
 
     return FcbNonpaged;
 }
@@ -1714,6 +1716,8 @@ UDFCreateBitmapStream(IN PIRP_CONTEXT IrpContext,
     ExInitializeFastMutex(&FcbNonpaged->FcbMutex);
     ExInitializeFastMutex(&FcbNonpaged->AdvancedFcbHeaderMutex);
     ExInitializeFastMutex(&FcbNonpaged->FcbFastMutex);
+    InitializeListHead(&FcbNonpaged->WriteRanges);
+    KeInitializeSpinLock(&FcbNonpaged->WriteRangesLock);
 
     // Initialize the FCB header
 

@@ -262,8 +262,23 @@ struct FCB_NONPAGED
     // Fast mutex for file name cache synchronization
     // Protects LCB->FileName when used as full path cache
     FAST_MUTEX FcbFastMutex;
+
+    // The parts of the file non-cached writes are writing or waiting to
+    // write (UDF_WRITE_RANGE), in the order they came, and their lock.
+    LIST_ENTRY WriteRanges;
+    KSPIN_LOCK WriteRangesLock;
 };
 typedef struct FCB_NONPAGED *PFCB_NONPAGED;
+
+// The part of a file one non-cached write covers, in whole sectors. It is on
+// the writer's stack: a thread only waits in kernel mode while it has one.
+typedef struct _UDF_WRITE_RANGE
+{
+    LIST_ENTRY Link;
+    LONGLONG Start;
+    LONGLONG End;
+    KEVENT Turn; // set when no earlier write overlaps this one any more
+} UDF_WRITE_RANGE, *PUDF_WRITE_RANGE;
 
 /**************************************************************************
     each open file/directory/volume is represented by a file control block.

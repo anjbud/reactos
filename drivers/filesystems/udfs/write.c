@@ -20,11 +20,76 @@
 // define the file specific bug-check id
 #define UDF_BUG_CHECK_ID UDF_FILE_WRITE
 
+/* TRUE if a write that came before Range covers part of it. */
+static BOOLEAN
+UDFWriteRangeBlocked(PFCB_NONPAGED Nonpaged, PUDF_WRITE_RANGE Range)
+{
+    PLIST_ENTRY Link;
+
+    for (Link = Range->Link.Blink; Link != &Nonpaged->WriteRanges; Link = Link->Blink)
+    {
+        PUDF_WRITE_RANGE Earlier = CONTAINING_RECORD(Link, UDF_WRITE_RANGE, Link);
+
+        if (Earlier->Start < Range->End && Range->Start < Earlier->End)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* Wait until no earlier write covers any part of the range. Writes that
+ * overlap go one at a time in the order they came; the rest don't wait.
+ * Taken after the main resource and before the paging resource: a thread
+ * that waits here must not hold paging, which the writes ahead of it need. */
+static VOID
+UDFLockWriteRange(PFCB Fcb, PUDF_WRITE_RANGE Range, LONGLONG Offset, ULONG Length)
+{
+    PFCB_NONPAGED Nonpaged = Fcb->FcbNonpaged;
+    LONGLONG SectorMask = (LONGLONG)Fcb->Vcb->SectorSize - 1;
+    BOOLEAN Blocked;
+    KIRQL Irql;
+
+    Range->Start = Offset & ~SectorMask;
+    Range->End = (Offset + Length + SectorMask) & ~SectorMask;
+    KeInitializeEvent(&Range->Turn, NotificationEvent, FALSE);
+
+    KeAcquireSpinLock(&Nonpaged->WriteRangesLock, &Irql);
+    InsertTailList(&Nonpaged->WriteRanges, &Range->Link);
+    Blocked = UDFWriteRangeBlocked(Nonpaged, Range);
+    KeReleaseSpinLock(&Nonpaged->WriteRangesLock, Irql);
+
+    if (Blocked)
+        KeWaitForSingleObject(&Range->Turn, Executive, KernelMode, FALSE, NULL);
+}
+
+static VOID
+UDFUnlockWriteRange(PFCB Fcb, PUDF_WRITE_RANGE Range)
+{
+    PFCB_NONPAGED Nonpaged = Fcb->FcbNonpaged;
+    PLIST_ENTRY Link;
+    KIRQL Irql;
+
+    KeAcquireSpinLock(&Nonpaged->WriteRangesLock, &Irql);
+    Link = Range->Link.Flink;
+    RemoveEntryList(&Range->Link);
+    for (; Link != &Nonpaged->WriteRanges; Link = Link->Flink)
+    {
+        PUDF_WRITE_RANGE Later = CONTAINING_RECORD(Link, UDF_WRITE_RANGE, Link);
+
+        if (Later->Start < Range->End && Range->Start < Later->End && !UDFWriteRangeBlocked(Nonpaged, Later))
+            KeSetEvent(&Later->Turn, IO_NO_INCREMENT, FALSE);
+    }
+    KeReleaseSpinLock(&Nonpaged->WriteRangesLock, Irql);
+}
+
 /*
  * Write the data of a non-cached write, with the main resource held and the
  * buffer locked. The paging resource is held exclusive throughout:
  * UDFMarkAllocatedAsRecorded may free and replace the mapping others would be
  * reading, and copy-on-write edits it.
+ *
+ * CcSetFileSizes can flush the file from a thread that is changing its size
+ * and holds both of its resources. Such a write takes no range, since waiting
+ * for one with paging held could deadlock.
  */
 static NTSTATUS
 UDFWriteNonCachedData(
@@ -39,10 +104,15 @@ UDFWriteNonCachedData(
     PIRP Irp = IrpContext->Irp;
     PUDF_DATALOC_INFO Dloc;
     struct UDF_IO_CONTEXT LocalIoContext;
+    UDF_WRITE_RANGE WriteRange;
     PUDF_COW_FREE Replaced = NULL;
+    BOOLEAN Nested = ExIsResourceAcquiredExclusiveLite(Fcb->Header.PagingIoResource);
     BOOLEAN PagingIoResourceAcquired = FALSE;
     LONGLONG ASize;
     NTSTATUS Status = STATUS_SUCCESS;
+
+    if (!Nested)
+        UDFLockWriteRange(Fcb, &WriteRange, StartingOffset, ByteCount);
 
     _SEH2_TRY
     {
@@ -109,6 +179,8 @@ UDFWriteNonCachedData(
         if (PagingIoResourceAcquired)
             UDFReleasePagingIo(IrpContext, Fcb);
         IrpContext->IoContext = NULL;
+        if (!Nested)
+            UDFUnlockWriteRange(Fcb, &WriteRange);
     }
     _SEH2_END;
 
