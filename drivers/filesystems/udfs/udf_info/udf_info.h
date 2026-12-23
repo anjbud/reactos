@@ -148,6 +148,21 @@ UDFGetMappingLength(IN PEXTENT_MAP Extent);
 // merge 2 sequencial file mappings
 PEXTENT_MAP
 __fastcall UDFMergeMappings(IN PEXTENT_MAP Extent, IN PEXTENT_MAP Extent2);
+// make Extent cover Next too if both are recorded and Next continues it on disk
+static __inline BOOLEAN
+UDFJoinExtents(IN uint32 BSh, IN OUT PEXTENT_MAP Extent, IN PEXTENT_MAP Next)
+{
+    uint32 len = Extent->extLength & UDF_EXTENT_LENGTH_MASK;
+    uint32 nextLen = Next->extLength & UDF_EXTENT_LENGTH_MASK;
+
+    if ((Extent->extLength >> 30) != EXTENT_RECORDED_ALLOCATED || !Extent->extLocation ||
+        (Next->extLength >> 30) != EXTENT_RECORDED_ALLOCATED || !Next->extLocation || !nextLen ||
+        (len & ((1 << BSh) - 1)) || Extent->extLocation + (len >> BSh) != Next->extLocation ||
+        len + nextLen > ALIGN_DOWN_BY(UDF_EXTENT_LENGTH_MASK, 1 << BSh))
+        return FALSE;
+    Extent->extLength += nextLen;
+    return TRUE;
+}
 
 // build file mapping according to ShortAllocDesc (SHORT_AD) array
 PEXTENT_MAP

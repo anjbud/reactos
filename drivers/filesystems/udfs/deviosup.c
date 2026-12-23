@@ -495,6 +495,16 @@ UDFLookupAllocation(_In_ PIRP_CONTEXT IrpContext,
         return FALSE;
     }
 
+    //  The mapping can hold an extent in pieces (cow.c).
+
+    EXTENT_MAP Joined = Extent[Index];
+
+    while (UDFJoinExtents(Vcb->SectorShift, &Joined, &Extent[++Index]))
+    {
+        AvailLength += Extent[Index].extLength & UDF_EXTENT_LENGTH_MASK;
+    }
+    *ByteCount = (ULONG)AvailLength;
+
     //  Apply sector relocation (sparing table / VAT).
 
     uint32 BlockCount = (uint32)(AvailLength >> Vcb->SectorShift);

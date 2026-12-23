@@ -1347,25 +1347,27 @@ UDFCowTeardown(IN PVCB Vcb)
  * more room than this. */
 #define CowMapRoom(Entries) (MyAlignSize__((Entries) * sizeof(EXTENT_MAP)) / sizeof(EXTENT_MAP))
 
+/* Make Last cover E too if E continues it on disk. Data kept inside the
+ * metadata area (old layouts) stays in the entries it has: its blocks are
+ * numbered through the Metadata File. */
+static BOOLEAN
+CowJoinExtent(PVCB Vcb, PEXTENT_MAP Last, PEXTENT_MAP E)
+{
+    EXTENT_MAP joined = *Last;
+
+    if (!UDFJoinExtents(Vcb->SectorShift, &joined, E) ||
+        (Vcb->Cow && (CowInRuns(Vcb->Cow, Last->extLocation) || CowInRuns(Vcb->Cow, E->extLocation))))
+        return FALSE;
+    *Last = joined;
+    return TRUE;
+}
+
 /* Add E after Out[*Count - 1], joining the two when E continues it on disk. */
 static VOID
-CowAppend(PEXTENT_MAP Out, uint32 *Count, PEXTENT_MAP E, uint32 BSh)
+CowAppend(PVCB Vcb, PEXTENT_MAP Out, uint32 *Count, PEXTENT_MAP E)
 {
-    PEXTENT_MAP last = *Count ? &Out[*Count - 1] : NULL;
-    uint32 lastBytes, bytes = E->extLength & UDF_EXTENT_LENGTH_MASK;
-
-    if (last && (last->extLength >> 30) == EXTENT_RECORDED_ALLOCATED &&
-        (E->extLength >> 30) == EXTENT_RECORDED_ALLOCATED && last->extLocation && E->extLocation)
-    {
-        lastBytes = last->extLength & UDF_EXTENT_LENGTH_MASK;
-        if (!(lastBytes & ((1 << BSh) - 1)) && last->extLocation + (lastBytes >> BSh) == E->extLocation &&
-            lastBytes + bytes <= ALIGN_DOWN_BY(UDF_EXTENT_LENGTH_MASK, 1 << BSh))
-        {
-            last->extLength += bytes;
-            return;
-        }
-    }
-    Out[(*Count)++] = *E;
+    if (!*Count || !CowJoinExtent(Vcb, &Out[*Count - 1], E))
+        Out[(*Count)++] = *E;
 }
 
 /* Write into Out the entries that replace Map[Lo, Hi) (Lo starting at block
@@ -1375,6 +1377,7 @@ CowAppend(PEXTENT_MAP Out, uint32 *Count, PEXTENT_MAP E, uint32 BSh)
  * range. Pure, so it can be tested on the host. */
 static VOID
 CowRelocateRange(
+    PVCB Vcb,
     PEXTENT_MAP Map,
     uint32 Lo,
     uint32 Hi,
@@ -1382,13 +1385,12 @@ CowRelocateRange(
     uint32 First,
     uint32 End,
     PEXTENT_MAP New,
-    uint32 BSh,
     PEXTENT_MAP Out,
     uint32 *OutCount,
     PEXTENT_MAP Freed,
     uint32 *FreedCount)
 {
-    uint32 i, nr = 0, nrUsed = 0, pos = LoPos;
+    uint32 i, nr = 0, nrUsed = 0, pos = LoPos, BSh = Vcb->SectorShift;
     EXTENT_MAP e;
 
     for (i = Lo; i < Hi; i++)
@@ -1401,7 +1403,7 @@ CowRelocateRange(
         pos = t;
         if (t <= First || s >= End || flags != (EXTENT_RECORDED_ALLOCATED << 30))
         {
-            CowAppend(Out, OutCount, &Map[i], BSh);
+            CowAppend(Vcb, Out, OutCount, &Map[i]);
             continue;
         }
         a = max(s, First);
@@ -1410,10 +1412,11 @@ CowRelocateRange(
         {
             e.extLocation = Map[i].extLocation;
             e.extLength = ((a - s) << BSh) | flags;
-            CowAppend(Out, OutCount, &e, BSh);
+            CowAppend(Vcb, Out, OutCount, &e);
         }
-        Freed[*FreedCount].extLocation = Map[i].extLocation + (a - s);
-        Freed[(*FreedCount)++].extLength = (b - a) << BSh;
+        e.extLocation = Map[i].extLocation + (a - s);
+        e.extLength = (b - a) << BSh;
+        CowAppend(Vcb, Freed, FreedCount, &e);
         /* bytes of this extent inside the range (a short tail stays short) */
         left = min(bytes, (b - s) << BSh) - ((a - s) << BSh);
         while (left)
@@ -1424,7 +1427,7 @@ CowRelocateRange(
 
             e.extLocation = New[nr].extLocation + nrUsed;
             e.extLength = take; // recorded
-            CowAppend(Out, OutCount, &e, BSh);
+            CowAppend(Vcb, Out, OutCount, &e);
             nrUsed += used;
             left -= take;
             if (nrUsed == ((New[nr].extLength & UDF_EXTENT_LENGTH_MASK) >> BSh))
@@ -1437,7 +1440,7 @@ CowRelocateRange(
         {
             e.extLocation = Map[i].extLocation + (b - s);
             e.extLength = (bytes - ((b - s) << BSh)) | flags;
-            CowAppend(Out, OutCount, &e, BSh);
+            CowAppend(Vcb, Out, OutCount, &e);
         }
     }
 }
@@ -1476,9 +1479,19 @@ typedef struct _UDF_COW_RANGE
  * beginning. They are right while DataLoc.Modified is UDF_MAPPING_MARKED.
  * The paging resource is held to read them, and held exclusive to change
  * them.
+ *
+ * Ahead of every mark some extents are cut into single blocks. The mapping
+ * says the same with these spare entries, and a write that adds entries
+ * joins that many of them again: only the entries up to there move, not the
+ * rest of the mapping. Whoever needs an extent whole joins the pieces with
+ * UDFJoinExtents.
  */
 #define UDF_COW_MARK_COUNT 500 // UDF_COW_MARKS fits in a page
+#define UDF_COW_MARK_STEP 256  // entries between marks, or more in a long mapping
 #define UDF_COW_MARKS_FROM 256 // entries; a shorter mapping has no marks
+#define UDF_COW_SPARE_PART 8   // one spare entry for this many others
+#define UDF_COW_SPARE_ONCE 64  // spare entries one write makes at most
+#define UDF_COW_MISSES 16      // writes without spare entries before they are set anew
 
 typedef struct _UDF_COW_MARK
 {
@@ -1491,6 +1504,8 @@ typedef struct _UDF_COW_MARKS
     int64 Bytes;    // the mapping's extents add up to
     uint32 Entries; // in the mapping, without the terminator
     uint32 Limit;   // with more entries than this the marks are set anew
+    uint32 Spare;   // about this many of the entries are spare
+    uint32 Misses;  // writes that found no spare entries
     uint32 Count;   // marks in use; the first is the start of the file
     UDF_COW_MARK Mark[UDF_COW_MARK_COUNT];
 } UDF_COW_MARKS, *PUDF_COW_MARKS;
@@ -1518,14 +1533,83 @@ CowFindMark(PUDF_COW_MARKS Marks, uint32 Block)
     return &Marks->Mark[lo];
 }
 
-/* Set the marks evenly over the mapping. FALSE if it is too short for them or
- * there is no memory. */
-static BOOLEAN
-CowSetMarks(PUDF_DATALOC_INFO Dloc, uint32 BSh)
+/* How many single blocks can be cut off an extent and joined again. */
+static uint32
+CowCanCut(PVCB Vcb, PEXTENT_MAP Entry)
 {
-    PEXTENT_MAP map = Dloc->DataLoc.Mapping;
+    if ((Entry->extLength >> 30) != EXTENT_RECORDED_ALLOCATED || !Entry->extLocation ||
+        (Vcb->Cow && CowInRuns(Vcb->Cow, Entry->extLocation)))
+        return 0;
+    return CowEntryBlocks(Entry, Vcb->SectorShift) - 1;
+}
+
+/* Cut single blocks off the ends of the extents in List, the last extent
+ * first, until they take More entries more. Returns how many there are then:
+ * fewer when the extents have no more blocks. List has room for them. */
+static uint32
+CowCutExtents(PVCB Vcb, PEXTENT_MAP List, uint32 Count, uint32 More)
+{
+    uint32 i, to, blocks, can = 0, BSh = Vcb->SectorShift;
+    EXTENT_MAP e;
+
+    for (i = 0; i < Count; i++)
+        can += CowCanCut(Vcb, &List[i]);
+    Count += min(More, can);
+    for (to = Count; i < to; List[--to] = e)
+    {
+        e = List[--i];
+        for (blocks = CowCanCut(Vcb, &e); blocks && to - 1 > i; blocks--)
+        {
+            to--;
+            List[to].extLocation = e.extLocation + blocks;
+            List[to].extLength = e.extLength - (blocks << BSh);
+            e.extLength = blocks << BSh;
+        }
+    }
+    return Count;
+}
+
+/* Join extents in Map[From, To) that continue each other until there are
+ * Count entries fewer, and move the entries before them up so the free ones
+ * are at From. FALSE, with nothing changed, if there are not that many. */
+static BOOLEAN
+CowTakeSpare(PVCB Vcb, PEXTENT_MAP Map, uint32 From, uint32 To, uint32 Count)
+{
+    uint32 at[8], found = 0, i;
+    EXTENT_MAP e = {0};
+
+    if (Count > RTL_NUMBER_OF(at))
+        return FALSE;
+    for (i = From; i < To && found < Count; i++)
+    {
+        if (i > From && CowJoinExtent(Vcb, &e, &Map[i]))
+            at[found++] = i;
+        else
+            e = Map[i];
+    }
+    if (found < Count)
+        return FALSE;
+    for (i = 0; i < Count; i++)
+    {
+        Map[at[i] - 1].extLength += Map[at[i]].extLength;
+        RtlMoveMemory(&Map[From + i + 1], &Map[From + i], (at[i] - From - i) * sizeof(EXTENT_MAP));
+    }
+    return TRUE;
+}
+
+/*
+ * Set the marks evenly over the mapping, with spare entries ahead of each,
+ * and join whatever else can be. That takes a new buffer; without memory for
+ * it the mapping stays as it is and only gets the marks. FALSE if it is too
+ * short for them or there is no memory for them either.
+ */
+static BOOLEAN
+CowSetMarks(PVCB Vcb, PUDF_DATALOC_INFO Dloc)
+{
+    PEXTENT_MAP map = Dloc->DataLoc.Mapping, newMap;
     PUDF_COW_MARKS marks = Dloc->CowMarks;
-    uint32 n, i, step, next = 0, block = 0;
+    uint32 n, i, step, first, spare, cut, out = 0, block = 0, BSh = Vcb->SectorShift;
+    EXTENT_MAP e;
 
     for (n = 0; map[n].extLength & UDF_EXTENT_LENGTH_MASK; n++)
         ;
@@ -1538,47 +1622,114 @@ CowSetMarks(PUDF_DATALOC_INFO Dloc, uint32 BSh)
             return FALSE;
         Dloc->CowMarks = marks;
     }
-    marks->Bytes = 0;
-    marks->Entries = n;
-    marks->Limit = 2 * n;
-    marks->Count = 0;
-    step = n / UDF_COW_MARK_COUNT + 1;
-    for (i = 0; i < n; i++)
+    step = max(n / (UDF_COW_MARK_COUNT - 1) + 1, UDF_COW_MARK_STEP);
+    newMap = (PEXTENT_MAP)MyAllocatePool__(
+        NonPagedPool, (n + (n / step + 1) * (step / UDF_COW_SPARE_PART) + 1) * sizeof(EXTENT_MAP));
+    RtlZeroMemory(marks, FIELD_OFFSET(UDF_COW_MARKS, Mark));
+    for (i = 0; i < n;)
     {
-        if (i == next)
+        marks->Mark[marks->Count].Index = first = out;
+        marks->Mark[marks->Count++].Block = block;
+        spare = newMap ? step / UDF_COW_SPARE_PART : 0;
+        while (i < n && (out < first + step || (spare && out < first + 2 * step)))
         {
-            marks->Mark[marks->Count].Index = i;
-            marks->Mark[marks->Count++].Block = block;
-            next += step;
+            e = map[i++];
+            while (newMap && i < n && CowJoinExtent(Vcb, &e, &map[i]))
+                i++;
+            marks->Bytes += e.extLength & UDF_EXTENT_LENGTH_MASK;
+            block += CowEntryBlocks(&e, BSh);
+            if (newMap)
+                newMap[out] = e;
+            if (++out < first + step || !spare)
+                continue;
+            cut = CowCutExtents(Vcb, &newMap[out - 1], 1, spare) - 1;
+            out += cut;
+            spare -= cut;
+            marks->Spare += cut;
         }
-        marks->Bytes += map[i].extLength & UDF_EXTENT_LENGTH_MASK;
-        block += CowEntryBlocks(&map[i], BSh);
+    }
+    marks->Entries = out;
+    marks->Limit = 2 * out;
+    if (newMap)
+    {
+        newMap[out].extLocation = 0;
+        newMap[out].extLength = 0;
+        Dloc->DataLoc.Mapping = newMap;
+        MyFreePool__(map);
     }
     return TRUE;
 }
 
+/*
+ * The Count entries of Out are about to replace Map[Ws, *We), the first at
+ * block WsPos. Make the two numbers the same if possible, so no other entry
+ * has to move: with fewer entries, cut Out into spare ones; with more, take
+ * spare entries from before the next mark and add their place to the range.
+ */
+static VOID
+CowFitRange(
+    PVCB Vcb,
+    PUDF_COW_MARKS Marks,
+    PEXTENT_MAP Map,
+    uint32 Ws,
+    uint32 WsPos,
+    uint32 *We,
+    PEXTENT_MAP Out,
+    uint32 *Count)
+{
+    PUDF_COW_MARK mark = CowFindMark(Marks, WsPos), end = &Marks->Mark[Marks->Count];
+    uint32 more = *Count - (*We - Ws);
+
+    if (*Count < *We - Ws)
+    {
+        more = *We - Ws - *Count;
+        if (more > UDF_COW_SPARE_ONCE)
+            return;
+        *Count = CowCutExtents(Vcb, Out, *Count, more);
+        Marks->Spare += more;
+    }
+    else if (more)
+    {
+        while (mark < end && mark->Index < *We)
+            mark++;
+        if (CowTakeSpare(Vcb, Map, *We, mark < end ? mark->Index : Marks->Entries, more))
+        {
+            *We += more;
+            Marks->Spare -= min(Marks->Spare, more);
+        }
+        else
+        {
+            Marks->Misses++;
+        }
+    }
+}
+
 /* Entries [Ws, We) of the mapping, the first at block WsPos, became Count
- * entries for the same blocks. FALSE once the mapping has twice as many
- * entries as at its shortest since the marks were set: they can be far apart
- * by then. */
+ * entries for the same blocks. FALSE when it is time to set the marks anew:
+ * the mapping has twice as many entries as at its shortest since they were
+ * set and they can be far apart, writes run out of spare entries, or most
+ * entries are spare. */
 static BOOLEAN
 CowMoveMarks(PUDF_COW_MARKS Marks, uint32 Ws, uint32 WsPos, uint32 We, uint32 Count)
 {
-    PUDF_COW_MARK mark = &Marks->Mark[Marks->Count - 1];
+    PUDF_COW_MARK mark = CowFindMark(Marks, WsPos), end = &Marks->Mark[Marks->Count];
 
-    for (; mark->Index > Ws; mark--)
+    for (; mark < end && mark->Index < We; mark++)
     {
-        if (mark->Index >= We)
+        if (mark->Index > Ws)
         {
-            mark->Index += Count - (We - Ws);
-            continue;
+            mark->Index = Ws;
+            mark->Block = WsPos;
         }
-        mark->Index = Ws;
-        mark->Block = WsPos;
     }
-    Marks->Entries += Count - (We - Ws);
-    Marks->Limit = min(Marks->Limit, 2 * Marks->Entries);
-    return Marks->Entries <= Marks->Limit;
+    if (Count != We - Ws)
+    {
+        for (; mark < end; mark++)
+            mark->Index += Count - (We - Ws);
+        Marks->Entries += Count - (We - Ws);
+        Marks->Limit = min(Marks->Limit, 2 * Marks->Entries);
+    }
+    return Marks->Entries <= Marks->Limit && Marks->Misses < UDF_COW_MISSES && Marks->Spare <= Marks->Entries / 2;
 }
 
 /* What UDFGetFileAllocationSize returns, with the paging resource held. */
@@ -1650,15 +1801,16 @@ CowRangeInMetadata(PUDF_COW Cow, PEXTENT_MAP Map, PUDF_COW_RANGE Range, uint32 B
  * memory; the mapping and New are then as they were.
  *
  * Only the entries for the range change: they are edited in the mapping's
- * own buffer, which moves to a larger one only when they outgrow the room
- * CowMapRoom knows it has. A map whose entry count goes back and forth
- * across an eighth step can move while its buffer still had room.
+ * own buffer, and spare entries make up for the difference in a long one.
+ * The rest moves when there are none, to a larger buffer when the entries
+ * outgrow the room CowMapRoom knows it has. A map whose entry count goes back
+ * and forth across an eighth step can move while its buffer still had room.
  */
 static PUDF_COW_FREE
 CowSwitchRange(PVCB Vcb, PUDF_DATALOC_INFO Dloc, PUDF_COW_RANGE Range, PEXTENT_MAP New)
 {
     PEXTENT_MAP map = Dloc->DataLoc.Mapping, newMap = NULL, out;
-    EXTENT_MAP local[16];
+    EXTENT_MAP local[32];
     PUDF_COW_FREE node;
     uint32 lo = Range->Lo, hi = Range->Hi, BSh = Vcb->SectorShift;
     uint32 n = 0, m, ws, wsPos, we, r = 0, freed = 0, newCount = 0, room;
@@ -1678,11 +1830,13 @@ CowSwitchRange(PVCB Vcb, PUDF_DATALOC_INFO Dloc, PUDF_COW_RANGE Range, PEXTENT_M
     if (out && node)
     {
         if (ws < lo)
-            CowAppend(out, &r, &map[ws], BSh);
-        CowRelocateRange(map, lo, hi, Range->LoPos, Range->First, Range->End, New, BSh, out, &r, node->Map, &freed);
+            CowAppend(Vcb, out, &r, &map[ws]);
+        CowRelocateRange(Vcb, map, lo, hi, Range->LoPos, Range->First, Range->End, New, out, &r, node->Map, &freed);
         if (we > hi)
-            CowAppend(out, &r, &map[hi], BSh);
-        ASSERT(r <= room && freed == Range->Parts);
+            CowAppend(Vcb, out, &r, &map[hi]);
+        ASSERT(r <= room && freed <= Range->Parts);
+        if (marked)
+            CowFitRange(Vcb, Dloc->CowMarks, map, ws, wsPos, &we, out, &r);
         if (r != we - ws)
         {
             /* The entries after the range move; find where they end. */
@@ -1733,7 +1887,7 @@ CowSwitchRange(PVCB Vcb, PUDF_DATALOC_INFO Dloc, PUDF_COW_RANGE Range, PEXTENT_M
     if (marked)
         marked = CowMoveMarks(Dloc->CowMarks, ws, wsPos, we, r);
     if (!marked)
-        marked = CowSetMarks(Dloc, BSh);
+        marked = CowSetMarks(Vcb, Dloc);
     Dloc->DataLoc.Modified = marked ? UDF_MAPPING_MARKED : TRUE;
     Dloc->AllocLoc.Modified = TRUE;
     if (Vcb->Cow)

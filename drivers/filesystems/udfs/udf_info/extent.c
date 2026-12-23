@@ -1053,6 +1053,7 @@ UDFBuildShortAllocDescs(IN PIRP_CONTEXT IrpContext,
     PEXTENT_MAP Extent = FileInfo->Dloc->DataLoc.Mapping;
     PEXTENT_INFO AllocExtent = &(FileInfo->Dloc->AllocLoc);
     PSHORT_AD Alloc;
+    EXTENT_MAP Joined = {0};
     uint32 NewLen;
     NTSTATUS status;
     uint32 ph_len = 0; // in general, this should be uint64,
@@ -1088,11 +1089,22 @@ UDFBuildShortAllocDescs(IN PIRP_CONTEXT IrpContext,
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     // fill contiguous AllocDesc buffer (decribing UserData)
-    for (i = 0; i < len; i++)
+    for (i = j = 0; j < len; j++)
     {
-        Alloc[i].extLength = Extent[i].extLength;
-        Alloc[i].extPosition = UDFPhysLbaToPart(Vcb, PartNum, Extent[i].extLocation);
+        // the mapping can hold an extent in pieces (cow.c), but not one in
+        // the Metadata Partition, where touching blocks can have any number
+        if (i && (!Vcb->MetadataFileInfo || PartNum != Vcb->MetadataRef) &&
+            UDFJoinExtents(Vcb->SectorShift, &Joined, &Extent[j]))
+        {
+            Alloc[i - 1].extLength = Joined.extLength;
+            continue;
+        }
+        Joined = Extent[j];
+        Alloc[i].extLength = Extent[j].extLength;
+        Alloc[i].extPosition = UDFPhysLbaToPart(Vcb, PartNum, Extent[j].extLocation);
+        i++;
     }
+    len = i;
     if (i)
     {
         Alloc[i - 1].extLength -=
@@ -1262,6 +1274,7 @@ UDFBuildLongAllocDescs(IN PIRP_CONTEXT IrpContext,
     PEXTENT_MAP Extent = FileInfo->Dloc->DataLoc.Mapping;
     PEXTENT_INFO AllocExtent = &(FileInfo->Dloc->AllocLoc);
     PLONG_AD Alloc;
+    EXTENT_MAP Joined = {0};
     uint32 NewLen;
     NTSTATUS status;
     uint32 ph_len = 0; // in general, this should be uint64,
@@ -1297,25 +1310,37 @@ UDFBuildLongAllocDescs(IN PIRP_CONTEXT IrpContext,
     }
 
     // fill contiguous AllocDesc buffer (decribing UserData)
-    for (i = 0; i < len; i++)
+    for (i = j = 0; j < len; j++)
     {
         uint32 DataPartNum = PartNum;
 
-        if (Vcb->MetadataFileInfo && Extent[i].extLocation)
+        if (Vcb->MetadataFileInfo && Extent[j].extLocation)
         {
-            DataPartNum = UDFGetRefPartNumByPhysLba(Vcb, Extent[i].extLocation);
+            DataPartNum = UDFGetRefPartNumByPhysLba(Vcb, Extent[j].extLocation);
             if (DataPartNum == LBA_OUT_OF_EXTENT)
             {
                 MyFreePool__(Alloc);
                 return STATUS_FILE_CORRUPT_ERROR;
             }
         }
-        Alloc[i].extLength = Extent[i].extLength;
+        // the mapping can hold an extent in pieces (cow.c), but not one in
+        // the Metadata Partition, where touching blocks can have any number
+        if (i && Alloc[i - 1].extLocation.partitionReferenceNum == (uint16)DataPartNum &&
+            (!Vcb->MetadataFileInfo || DataPartNum != Vcb->MetadataRef) &&
+            UDFJoinExtents(Vcb->SectorShift, &Joined, &Extent[j]))
+        {
+            Alloc[i - 1].extLength = Joined.extLength;
+            continue;
+        }
+        Joined = Extent[j];
+        Alloc[i].extLength = Extent[j].extLength;
         Alloc[i].extLocation.logicalBlockNum =
-            Extent[i].extLocation ? UDFPhysLbaToPart(Vcb, DataPartNum, Extent[i].extLocation) : 0;
+            Extent[j].extLocation ? UDFPhysLbaToPart(Vcb, DataPartNum, Extent[j].extLocation) : 0;
         Alloc[i].extLocation.partitionReferenceNum = (uint16)DataPartNum;
         RtlZeroMemory(&(Alloc[i].impUse), sizeof(Alloc[i].impUse));
+        i++;
     }
+    len = i;
 
     if (i)
     {
