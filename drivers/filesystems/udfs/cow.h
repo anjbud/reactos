@@ -40,6 +40,11 @@
  * The data goes out before the switch, while no mapping refers to the new
  * blocks, so writes to different parts of a file reach the disk at the same
  * time; the paging resource is held exclusive only for the switch.
+ *
+ * On a volume with little free space, replaced blocks can take up all of it
+ * before they are freed. A write that finds no room then has them freed
+ * (UDFCowMakeRoom). It goes over the old data only if there are none to
+ * free, so the volume is really full.
  */
 
 #define UDF_COW_UNIT_BLOCKS 8     // 4 KB units with 512-byte blocks
@@ -48,6 +53,8 @@
 #define UDF_COW_MAX_RUNS 64       // Metadata File extents handled
 #define UDF_COW_HEADROOM 131072   // 64 MB of free metadata blocks covered
 #define UDF_COW_QUIESCE_TRIES 150 // x 20 ms waiting for the volume resource
+#define UDF_COW_ROOM_BLOCKS 2048  // 1 MB of replaced blocks: worth a checkpoint when room runs out
+#define UDF_COW_ROOM_TRIES 4      // for a write that keeps finding no room
 
 typedef struct _UDF_COW_RUN
 {
@@ -83,11 +90,13 @@ typedef struct _UDF_COW
     uint32 DirtyUnits;
     // Frees wait two checkpoints: Pending collects them, Waiting holds the
     // ones detached at the previous checkpoint. Replaced holds file data
-    // blocks whose file entry is written; they wait for one. Guarded by
-    // BitMapResource1.
+    // blocks whose file entry is written; they wait for one. Freeing counts
+    // checkpoints that detached some and aren't done freeing them. Guarded
+    // by BitMapResource1.
     PUDF_COW_FREE Pending;
     PUDF_COW_FREE Waiting;
     PUDF_COW_FREE Replaced;
+    volatile LONG Freeing;
     PETHREAD ApplyThread;
     BOOLEAN TrimUnsupported;
     BOOLEAN BitmapUsable; // the partition has an on-disk space bitmap
@@ -158,7 +167,13 @@ int64
 UDFCowAllocationSize(IN PUDF_DATALOC_INFO Dloc);
 
 PEXTENT_MAP
-UDFCowAllocData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN struct FCB *Fcb, IN uint32 Blocks);
+UDFCowAllocData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN struct FCB *Fcb, IN uint32 Blocks, OUT PBOOLEAN Waiting);
+
+NTSTATUS
+UDFCowWriteEntry(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN struct FCB *Fcb);
+
+PEXTENT_MAP
+UDFCowMakeRoom(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN struct FCB *Fcb, IN uint32 Blocks);
 
 VOID
 UDFCowDiscardData(IN PVCB Vcb, IN PEXTENT_MAP Blocks);

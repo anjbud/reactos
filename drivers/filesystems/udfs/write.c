@@ -90,7 +90,8 @@ UDFUnlockWriteRange(PFCB Fcb, PUDF_WRITE_RANGE Range)
  * No mapping refers to those yet, so the paging resource isn't held while the
  * data is written. It is then taken exclusive to switch the range to them,
  * which waits for whoever is reading the mapping. If the data can't be
- * written, the file keeps its old blocks.
+ * written, the file keeps its old blocks. Only if the volume is too full for
+ * a copy, with nothing to free, does the data go over the old.
  *
  * Other writes over recorded data go in place with the paging resource held
  * shared. A write that changes what is recorded, or whose data is in the file
@@ -120,6 +121,8 @@ UDFWriteNonCachedData(
     PUDF_COW_FREE Replaced = NULL;
     BOOLEAN Nested = ExIsResourceAcquiredExclusiveLite(Fcb->Header.PagingIoResource);
     BOOLEAN PagingIoResourceAcquired = FALSE;
+    BOOLEAN RoomWaiting;
+    ULONG Blocks;
     LONGLONG ASize;
     NTSTATUS Status = STATUS_SUCCESS;
 
@@ -150,8 +153,19 @@ UDFWriteNonCachedData(
             }
             if (Path == UdfWriteNewBlocks)
             {
-                NewBlocks =
-                    UDFCowAllocData(IrpContext, Vcb, Fcb, (ByteCount + Vcb->SectorSize - 1) >> Vcb->SectorShift);
+                Blocks = (ByteCount + Vcb->SectorSize - 1) >> Vcb->SectorShift;
+                NewBlocks = UDFCowAllocData(IrpContext, Vcb, Fcb, Blocks, &RoomWaiting);
+                if (!NewBlocks && RoomWaiting)
+                {
+                    // The main resource keeps what the plan went by as it was.
+
+                    UDFReleasePagingIo(IrpContext, Fcb);
+                    PagingIoResourceAcquired = FALSE;
+                    UDFAcquirePagingIoExclusive(IrpContext, Fcb);
+                    PagingIoResourceAcquired = TRUE;
+                    NewBlocks = UDFCowMakeRoom(IrpContext, Vcb, Fcb, Blocks);
+                    UDFConvertExclusiveToSharedLite(Fcb->Header.PagingIoResource);
+                }
                 if (!NewBlocks)
                     Path = UdfWriteInPlace; // no room for a copy
             }
@@ -214,27 +228,12 @@ UDFWriteNonCachedData(
         UDFCowRelocateDone(Vcb, Dloc, Replaced);
 
         /* Rebuild at most once per checkpoint unless this is a
-         * write-through request. Taking Main after Paging must
-         * not block. Unflushed mappings remain dirty. */
+         * write-through request. Unflushed mappings remain dirty. */
         if (Replaced && NT_SUCCESS(Status) &&
             (FlagOn(IrpContext->Flags, IRP_CONTEXT_FLAG_WRITE_THROUGH) ||
              InterlockedCompareExchange(&Dloc->CowDataFlushSerial, 0, 0) !=
                  InterlockedCompareExchange(&Vcb->CowCheckpointSerial, 0, 0)))
-        {
-            PERESOURCE Main = &Fcb->FcbNonpaged->FcbResource;
-            BOOLEAN Owned, Taken;
-            KeEnterCriticalRegion();
-            Owned = ExIsResourceAcquiredSharedLite(Main);
-            Taken = !Owned && ExAcquireResourceExclusiveLite(Main, FALSE);
-            if (Owned || Taken)
-            {
-                (VOID) UDFFlushFE(
-                    IrpContext, Vcb, Fcb->FileInfo, UDFGetRefPartNumByPhysLba(Vcb, Dloc->FELoc.Mapping[0].extLocation));
-                if (Taken)
-                    ExReleaseResourceLite(Main);
-            }
-            KeLeaveCriticalRegion();
-        }
+            (VOID) UDFCowWriteEntry(IrpContext, Vcb, Fcb);
 
         if (Path == UdfWriteExclusive)
         {

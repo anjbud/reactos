@@ -638,11 +638,13 @@ CowWaitForReads(volatile LONG *Before)
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
 }
 
+/* ReplacedOnly leaves all frees waiting but those of blocks that writes
+ * replaced, so it can follow another checkpoint at once. */
 static NTSTATUS
-CowCheckpoint(PIRP_CONTEXT IrpContext, PVCB Vcb)
+CowCheckpoint(PIRP_CONTEXT IrpContext, PVCB Vcb, BOOLEAN ReplacedOnly)
 {
     PUDF_COW cow = Vcb->Cow;
-    PUDF_COW_FREE ready, replaced;
+    PUDF_COW_FREE ready = NULL, replaced;
     volatile LONG *reads = NULL;
     NTSTATUS status;
 
@@ -654,9 +656,13 @@ CowCheckpoint(PIRP_CONTEXT IrpContext, PVCB Vcb)
     UDFAcquireResourceExclusive(&(Vcb->BitMapResource1), TRUE);
     replaced = cow->Replaced;
     cow->Replaced = NULL;
-    ready = cow->Waiting;
-    cow->Waiting = cow->Pending;
-    cow->Pending = NULL;
+    if (!ReplacedOnly)
+    {
+        ready = cow->Waiting;
+        cow->Waiting = cow->Pending;
+        cow->Pending = NULL;
+    }
+    cow->Freeing++;
     UDFReleaseResource(&(Vcb->BitMapResource1));
 
     KeEnterCriticalRegion();
@@ -676,13 +682,14 @@ CowCheckpoint(PIRP_CONTEXT IrpContext, PVCB Vcb)
         CowApplyFrees(Vcb, cow, replaced);
         CowApplyFrees(Vcb, cow, ready);
     }
-    else
+    UDFAcquireResourceExclusive(&(Vcb->BitMapResource1), TRUE);
+    if (!NT_SUCCESS(status))
     {
-        UDFAcquireResourceExclusive(&(Vcb->BitMapResource1), TRUE);
         cow->Replaced = CowJoin(replaced, cow->Replaced);
         cow->Waiting = CowJoin(ready, cow->Waiting);
-        UDFReleaseResource(&(Vcb->BitMapResource1));
     }
+    cow->Freeing--;
+    UDFReleaseResource(&(Vcb->BitMapResource1));
     return status;
 }
 
@@ -725,9 +732,10 @@ UDFCowEndEntry(IN PVCB Vcb, IN OUT PBOOLEAN Held)
  * blocked waiter would deadlock with UDFCowStop called by an owner, so it
  * polls, and after about three seconds of constant activity it gives up
  * and checkpoints anyway (the old behaviour) rather than never committing.
+ * Shared is enough to keep all of them out but creates.
  */
 static BOOLEAN
-CowQuiesce(PVCB Vcb, PUDF_COW Cow)
+CowQuiesce(PVCB Vcb, PUDF_COW Cow, BOOLEAN Exclusive)
 {
     LARGE_INTEGER delay;
     ULONG i;
@@ -735,7 +743,8 @@ CowQuiesce(PVCB Vcb, PUDF_COW Cow)
     delay.QuadPart = -10LL * 1000 * 20;
     for (i = 0; i < UDF_COW_QUIESCE_TRIES; i++)
     {
-        if (ExAcquireResourceExclusiveLite(&Vcb->VcbResource, FALSE))
+        if (Exclusive ? ExAcquireResourceExclusiveLite(&Vcb->VcbResource, FALSE)
+                      : ExAcquireSharedStarveExclusive(&Vcb->VcbResource, FALSE))
             return TRUE;
         if (Cow && Cow->Stop)
             return FALSE;
@@ -770,9 +779,9 @@ CowThread(PVOID Context)
         irpContext.RealDevice = Vcb->Vpb->RealDevice;
         irpContext.Flags = IRP_CONTEXT_FLAG_ON_STACK | IRP_CONTEXT_FLAG_WAIT;
         KeEnterCriticalRegion();
-        held = CowQuiesce(Vcb, cow);
+        held = CowQuiesce(Vcb, cow, TRUE);
         if (!cow->Stop)
-            (VOID) CowCheckpoint(&irpContext, Vcb);
+            (VOID) CowCheckpoint(&irpContext, Vcb, FALSE);
         if (held)
             ExReleaseResourceLite(&Vcb->VcbResource);
         KeLeaveCriticalRegion();
@@ -800,7 +809,7 @@ UDFCowSync(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb)
         held = TRUE;
     }
     UDFAcquireResourceShared(&(Vcb->MetadataGrowResource), TRUE);
-    status = CowCheckpoint(IrpContext, Vcb);
+    status = CowCheckpoint(IrpContext, Vcb, FALSE);
     UDFReleaseResource(&(Vcb->MetadataGrowResource));
     if (held)
         ExReleaseResourceLite(&Vcb->VcbResource);
@@ -1324,7 +1333,7 @@ CowStopHeld(PIRP_CONTEXT IrpContext, PVCB Vcb)
         return STATUS_SUCCESS;
     CowStopThread(cow);
 
-    status = CowCheckpoint(IrpContext, Vcb);
+    status = CowCheckpoint(IrpContext, Vcb, FALSE);
     if (!NT_SUCCESS(status))
         return status;
 
@@ -1993,23 +2002,69 @@ UDFCowPlanWrite(IN PVCB Vcb, IN PFCB Fcb, IN LONGLONG Offset, IN ULONG Length)
     return path;
 }
 
+/* Give back blocks no mapping was switched to. They can be used again at once. */
+VOID
+UDFCowDiscardData(IN PVCB Vcb, IN PEXTENT_MAP Blocks)
+{
+    UDFMarkSpaceAsXXX(Vcb, 0, Blocks, AS_FREE);
+    MyFreePool__(Blocks);
+}
+
+/* Blocks in the frees from List on, counted up to Enough. */
+static uint32
+CowCountFrees(PVCB Vcb, PUDF_COW_FREE List, uint32 Enough)
+{
+    uint32 count = 0, i;
+
+    for (; List && count < Enough; List = List->Next)
+        for (i = 0; List->Map[i].extLength & UDF_EXTENT_LENGTH_MASK; i++)
+            count += CowEntryBlocks(&List->Map[i], Vcb->SectorShift);
+    return count;
+}
+
+/* Whether UDFCowMakeRoom can help: enough blocks wait only for the file's
+ * entry or a checkpoint, or frees are just being applied, by a checkpoint or
+ * because copy-on-write went off for the metadata area to grow. Called with
+ * BitMapResource1 held. */
+static BOOLEAN
+CowRoomWaiting(PVCB Vcb, PUDF_DATALOC_INFO Dloc)
+{
+    PUDF_COW cow = Vcb->Cow;
+    uint32 count;
+    KIRQL irql;
+
+    if (!cow || cow->Freeing)
+        return TRUE;
+    count = CowCountFrees(Vcb, cow->Replaced, UDF_COW_ROOM_BLOCKS);
+    KeAcquireSpinLock(&Vcb->CowDataLock, &irql);
+    count += CowCountFrees(Vcb, Dloc->CowDataFrees, UDF_COW_ROOM_BLOCKS);
+    KeReleaseSpinLock(&Vcb->CowDataLock, irql);
+    return count >= UDF_COW_ROOM_BLOCKS;
+}
+
 /* Blocks for a write to put file data in, marked recorded so the write can
- * use them as they are. NULL if there is no room. No mapping refers to
- * them yet: hand them to UDFCowSwitchData or UDFCowDiscardData. */
+ * use them as they are. No mapping refers to them yet: hand them to
+ * UDFCowSwitchData or UDFCowDiscardData. NULL if there is no room; Waiting
+ * then tells if UDFCowMakeRoom can make some. */
 PEXTENT_MAP
-UDFCowAllocData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb, IN uint32 Blocks)
+UDFCowAllocData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb, IN uint32 Blocks, OUT PBOOLEAN Waiting)
 {
     EXTENT_INFO alloc = {0};
     uint32 ref = Vcb->MetadataPhysRef, i;
     NTSTATUS status;
 
+    /* Held throughout, so nothing is freed after the search and before the
+     * look at what waits. */
+    UDFAcquireResourceExclusive(&(Vcb->BitMapResource1), TRUE);
     status = UDFAllocFreeExtent(
         IrpContext, Vcb, ((int64)Blocks) << Vcb->SectorShift, UDFPartStart(Vcb, ref), UDFPartEnd(Vcb, ref), &alloc,
         Fcb->FileInfo->Dloc->DataLoc.Flags);
+    *Waiting = !NT_SUCCESS(status) && CowRoomWaiting(Vcb, Fcb->FileInfo->Dloc);
+    UDFReleaseResource(&(Vcb->BitMapResource1));
     if (!NT_SUCCESS(status) || !alloc.Mapping)
     {
         if (alloc.Mapping)
-            MyFreePool__(alloc.Mapping);
+            UDFCowDiscardData(Vcb, alloc.Mapping);
         return NULL;
     }
     for (i = 0; alloc.Mapping[i].extLength & UDF_EXTENT_LENGTH_MASK; i++)
@@ -2017,12 +2072,71 @@ UDFCowAllocData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb, IN uint32 
     return alloc.Mapping;
 }
 
-/* Give back blocks no mapping was switched to. */
-VOID
-UDFCowDiscardData(IN PVCB Vcb, IN PEXTENT_MAP Blocks)
+/*
+ * Write the entry of a file from its mapping, which the paging resource,
+ * held exclusive, keeps as it is. That releases the blocks writes replaced.
+ * The main resource comes before the paging resource, so this doesn't wait
+ * for it: if another thread has it, a later write writes the entry.
+ */
+NTSTATUS
+UDFCowWriteEntry(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb)
 {
-    UDFMarkSpaceAsXXX(Vcb, 0, Blocks, AS_DISCARDED);
-    MyFreePool__(Blocks);
+    PERESOURCE main = &Fcb->FcbNonpaged->FcbResource;
+    BOOLEAN owned, taken;
+    NTSTATUS status = STATUS_LOCK_NOT_GRANTED;
+
+    KeEnterCriticalRegion();
+    owned = ExIsResourceAcquiredSharedLite(main);
+    taken = !owned && ExAcquireResourceExclusiveLite(main, FALSE);
+    if (owned || taken)
+    {
+        status = UDFFlushFE(
+            IrpContext, Vcb, Fcb->FileInfo,
+            UDFGetRefPartNumByPhysLba(Vcb, Fcb->FileInfo->Dloc->FELoc.Mapping[0].extLocation));
+        if (taken)
+            ExReleaseResourceLite(main);
+    }
+    KeLeaveCriticalRegion();
+    return status;
+}
+
+/*
+ * UDFCowAllocData found no room, but blocks that writes replaced are waiting
+ * to be freed. Rather than have the write go over data the last checkpoint
+ * points to, write the file's entry, commit it, and use the blocks that
+ * frees. Called with the paging resource held exclusive. The volume resource
+ * comes before that, so a paging write, which doesn't hold it, only tries.
+ */
+PEXTENT_MAP
+UDFCowMakeRoom(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb, IN uint32 Blocks)
+{
+    PUDF_DATALOC_INFO dloc = Fcb->FileInfo->Dloc;
+    PEXTENT_MAP blocks;
+    LARGE_INTEGER delay;
+    BOOLEAN held, waiting;
+    int tries;
+
+    delay.QuadPart = -10LL * 1000;
+    held = !ExIsResourceAcquiredSharedLite(&Vcb->VcbResource) && CowQuiesce(Vcb, NULL, FALSE);
+    /* One write at a time does this. The others find what it freed. */
+    UDFAcquireResourceExclusive(&(Vcb->MetadataGrowResource), TRUE);
+    for (tries = 0;; tries++)
+    {
+        blocks = UDFCowAllocData(IrpContext, Vcb, Fcb, Blocks, &waiting);
+        if (blocks || !waiting || tries == UDF_COW_ROOM_TRIES)
+            break;
+        if (dloc->CowDataFrees && !NT_SUCCESS(UDFCowWriteEntry(IrpContext, Vcb, Fcb)))
+            break;
+        if (!NT_SUCCESS(CowCheckpoint(IrpContext, Vcb, TRUE)))
+            break;
+        /* A flush or the checkpoint thread can have got to them first. */
+        while (Vcb->Cow && Vcb->Cow->Freeing)
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    UDFReleaseResource(&(Vcb->MetadataGrowResource));
+    if (held)
+        ExReleaseResourceLite(&Vcb->VcbResource);
+    return blocks;
 }
 
 /*
@@ -2065,7 +2179,7 @@ UDFCowRelocateData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb, IN LONG
     UDF_COW_RANGE range;
     PEXTENT_MAP blocks;
     PUDF_COW_FREE old;
-    BOOLEAN move = FALSE;
+    BOOLEAN move = FALSE, waiting;
 
     if (!Length || (Offset & (Vcb->SectorSize - 1)))
         return NULL;
@@ -2078,7 +2192,13 @@ UDFCowRelocateData(IN PIRP_CONTEXT IrpContext, IN PVCB Vcb, IN PFCB Fcb, IN LONG
     UDFReleaseResource(&(Vcb->MetadataGrowResource));
     if (!move)
         return NULL;
-    blocks = UDFCowAllocData(IrpContext, Vcb, Fcb, range.Recorded);
+    blocks = UDFCowAllocData(IrpContext, Vcb, Fcb, range.Recorded, &waiting);
+    if (!blocks && waiting)
+    {
+        blocks = UDFCowMakeRoom(IrpContext, Vcb, Fcb, range.Recorded);
+        /* Writing the file entry can have joined extents. */
+        CowFindRange(dloc, Offset, Length, Vcb->SectorShift, &range);
+    }
     if (!blocks)
         return NULL; // no room for a copy: write in place
     UDFAcquireResourceShared(&(Vcb->MetadataGrowResource), TRUE);

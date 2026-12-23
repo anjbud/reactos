@@ -2070,7 +2070,8 @@ UDFAllocFreeExtent_(IN PIRP_CONTEXT IrpContext,
                           Vcb->FSBM_BitCount));
             if (ExtInfo->Mapping)
             {
-                UDFMarkSpaceAsXXXNoProtect(Vcb, 0, ExtInfo->Mapping, AS_DISCARDED); // free
+                // Nothing refers to these yet, so they don't wait for a checkpoint.
+                UDFMarkSpaceAsXXXNoProtect(Vcb, 0, ExtInfo->Mapping, AS_FREE);
                 MyFreePool__(ExtInfo->Mapping);
                 ExtInfo->Mapping = NULL;
             }
