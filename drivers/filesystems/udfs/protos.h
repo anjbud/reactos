@@ -918,11 +918,12 @@ UDFClrModified(IN PVCB Vcb);
 //#endif //ALLOW_SPARSE
 
 BOOLEAN
-UDFZeroData(IN PVCB Vcb,
-            IN PFILE_OBJECT FileObject,
-            IN ULONG StartingZero,
-            IN ULONG ByteCount,
-            IN BOOLEAN CanWait);
+UDFZeroData(
+    IN PVCB Vcb,
+    IN PFILE_OBJECT FileObject,
+    IN LONGLONG StartingZero,
+    IN LONGLONG ByteCount,
+    IN BOOLEAN CanWait);
 
 NTSTATUS
 UDFToggleMediaEjectDisable(IN PVCB Vcb, IN BOOLEAN PreventRemoval);

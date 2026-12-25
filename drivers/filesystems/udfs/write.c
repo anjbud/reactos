@@ -1366,11 +1366,7 @@ UDFPurgeCacheEx_(PFCB Fcb,
 } // end UDFPurgeCacheEx_()
 
 BOOLEAN
-UDFZeroData(IN PVCB Vcb,
-            IN PFILE_OBJECT FileObject,
-            IN ULONG StartingZero,
-            IN ULONG ByteCount,
-            BOOLEAN CanWait)
+UDFZeroData(IN PVCB Vcb, IN PFILE_OBJECT FileObject, IN LONGLONG StartingZero, IN LONGLONG ByteCount, BOOLEAN CanWait)
 
 /*++
 
@@ -1379,8 +1375,8 @@ UDFZeroData(IN PVCB Vcb,
 
 --*/
 {
-    LARGE_INTEGER ZeroStart = {{0, 0}};
-    LARGE_INTEGER BeyondZeroEnd = {{0, 0}};
+    LARGE_INTEGER ZeroStart;
+    LARGE_INTEGER BeyondZeroEnd;
 
     BOOLEAN Finished;
 
@@ -1388,25 +1384,12 @@ UDFZeroData(IN PVCB Vcb,
 
     ULONG LBS = Vcb->SectorSize;
 
-    ZeroStart.LowPart = (StartingZero + (LBS - 1)) & ~(LBS - 1);
-
     //
-    //  Detect overflow if we were asked to zero in the last sector of the file,
-    //  which must be "zeroed" already (or we're in trouble).
+    //  Files can be larger than 4 GiB, so all of this has to be 64-bit.
     //
 
-    if (StartingZero != 0 && ZeroStart.LowPart == 0)
-    {
-
-        return TRUE;
-    }
-
-    //
-    //  Note that BeyondZeroEnd can take the value 4gb.
-    //
-
-    BeyondZeroEnd.QuadPart =
-        ((ULONGLONG)StartingZero + ByteCount + (LBS - 1)) & (~((LONGLONG)LBS - 1));
+    ZeroStart.QuadPart = (StartingZero + (LBS - 1)) & ~((LONGLONG)LBS - 1);
+    BeyondZeroEnd.QuadPart = (StartingZero + ByteCount + (LBS - 1)) & ~((LONGLONG)LBS - 1);
 
     //
     //  If we were called to just zero part of a sector we are in trouble.
